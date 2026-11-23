@@ -2,9 +2,12 @@
 """claude-box: a fresh container per run, with Claude Code in it."""
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import fcntl
+import glob
+import io
 import json
 import os
 import re
@@ -2356,10 +2359,13 @@ def start_gpg_agent():
 # offer it inside their VM, at MAC_SSH_AUTH_SOCK, with every key it holds.
 #
 # Everywhere else, and on the Mac with --ssh-key, the box talks to a filter cb
-# forks off for it, in front of the host's $SSH_AUTH_SOCK. It lists and signs
-# with the keys --ssh-key names, or all of them where none are named, and
-# refuses the rest of what a client may ask an agent: adding, removing and
-# locking keys among it. On Linux it listens on a socket in a directory
+# forks off for it. The filter stands in front of every agent on the host:
+# $SSH_AUTH_SOCK, and each IdentityAgent the ssh config gives a host, such as
+# 1Password's. The box sees their keys as one agent's, and a sign request
+# goes to the agent that holds the key. It lists and signs with the keys
+# --ssh-key names, or all of them where none are named, and refuses the rest
+# of what a client may ask an agent: adding, removing and locking keys among
+# it. On Linux it listens on a socket in a directory
 # mounted in the box. On the Mac it is relayed over TCP the way the gpg agent
 # is, with a token, and cb-relay in the box offers it as a socket again.
 #
@@ -2489,132 +2495,255 @@ def agent_message(payload):
     return struct.pack(">I", len(payload)) + payload
 
 
-def filter_identities(reply, allowed):
-    """An identities answer with only the keys in `allowed` left in it."""
+def parse_identities(reply):
+    """The keys of an identities answer, as [(blob, entry)], where entry is
+    the blob and its comment as the answer spells them."""
     (count,) = struct.unpack_from(">I", reply, 1)
     offset = 5
-    kept = []
+    keys = []
     for _ in range(count):
         blob, end = ssh_string(reply, offset)
         _, end = ssh_string(reply, end)
-        if ssh_fingerprint(blob) in allowed:
-            kept.append(reply[offset:end])
+        keys.append((blob, reply[offset:end]))
         offset = end
-    return (
-        bytes([SSH_AGENT_IDENTITIES_ANSWER])
-        + struct.pack(">I", len(kept))
-        + b"".join(kept)
-    )
+    return keys
 
 
-def filter_agent_request(request, ask, allowed):
-    """The reply to one request from a box, without its length.
+class AgentRouter:
+    """What one connection from a box sees: the keys of every agent on the
+    host as one agent, cut down to the ones it may use.
 
-    `ask` passes a request on to the host's agent and returns the reply.
+    `upstreams` are the agents' sockets, in order; a key two of them hold is
+    the first one's. A sign request goes to the agent that listed the key.
     `allowed` is the set of fingerprints the box may list and sign with, or
-    None for every key the agent holds. Whatever else the box asks for is
-    refused here and never reaches the agent.
+    None for all of them. Whatever else the box asks for is refused here and
+    reaches no agent.
+
+    `ask(upstream, request)` returns an agent's reply, or None when it cannot
+    be had; by default it talks to the socket, one connection per agent for
+    as long as the box's connection lasts.
     """
-    kind = request[0]
-    try:
-        if kind == SSH_AGENTC_REQUEST_IDENTITIES:
-            reply = ask(request)
-            if allowed is not None and reply[:1] == bytes([SSH_AGENT_IDENTITIES_ANSWER]):
-                reply = filter_identities(reply, allowed)
+
+    def __init__(self, upstreams, allowed, ask=None):
+        self.upstreams = list(upstreams)
+        self.allowed = allowed
+        self.ask = ask or self.ask_socket
+        self.owner = {}
+        self.conns = {}
+
+    def ask_socket(self, upstream, request):
+        try:
+            agent = self.conns.get(upstream)
+            if agent is None:
+                agent = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.conns[upstream] = agent
+                agent.connect(upstream)
+            agent.sendall(agent_message(request))
+            reply = read_agent_message(agent)
+            if reply is None:
+                raise OSError("hung up")
             return reply
-        if kind == SSH_AGENTC_SIGN_REQUEST:
-            blob, _ = ssh_string(request, 1)
-            if allowed is None or ssh_fingerprint(blob) in allowed:
-                return ask(request)
-        elif kind == SSH_AGENTC_EXTENSION:
-            name, _ = ssh_string(request, 1)
-            if name in SSH_ALLOWED_EXTENSIONS:
-                return ask(request)
-    except (ValueError, struct.error):
-        pass
-    print("ssh filter: refused a request of type {}".format(kind))
-    return bytes([SSH_AGENT_FAILURE])
+        except OSError as error:
+            print("ssh filter: the agent at {}: {}".format(upstream, error))
+            self.conns.pop(upstream).close()
+            return None
+
+    def close(self):
+        for agent in self.conns.values():
+            agent.close()
+        self.conns.clear()
+
+    def permits(self, blob):
+        return self.allowed is None or ssh_fingerprint(blob) in self.allowed
+
+    def identities(self):
+        """Every agent's keys, the first agent's where two hold one; and who
+        holds which is remembered for the sign requests."""
+        keys = []
+        for upstream in self.upstreams:
+            reply = self.ask(upstream, bytes([SSH_AGENTC_REQUEST_IDENTITIES]))
+            if not reply or reply[0] != SSH_AGENT_IDENTITIES_ANSWER:
+                continue
+            for blob, entry in parse_identities(reply):
+                if blob not in self.owner or self.owner[blob] == upstream:
+                    self.owner[blob] = upstream
+                    keys.append((blob, entry))
+        return keys
+
+    def answer(self, request):
+        """The reply to one request from the box, without its length."""
+        kind = request[0]
+        try:
+            if kind == SSH_AGENTC_REQUEST_IDENTITIES:
+                kept = [entry for blob, entry in self.identities() if self.permits(blob)]
+                return (
+                    bytes([SSH_AGENT_IDENTITIES_ANSWER])
+                    + struct.pack(">I", len(kept))
+                    + b"".join(kept)
+                )
+            if kind == SSH_AGENTC_SIGN_REQUEST:
+                blob, _ = ssh_string(request, 1)
+                if self.permits(blob):
+                    if blob not in self.owner:
+                        self.identities()
+                    if blob in self.owner:
+                        reply = self.ask(self.owner[blob], request)
+                        if reply:
+                            return reply
+                    return bytes([SSH_AGENT_FAILURE])
+            elif kind == SSH_AGENTC_EXTENSION:
+                name, _ = ssh_string(request, 1)
+                if name in SSH_ALLOWED_EXTENSIONS:
+                    return self.extension(request)
+        except (ValueError, struct.error):
+            pass
+        print("ssh filter: refused a request of type {}".format(kind))
+        return bytes([SSH_AGENT_FAILURE])
+
+    def extension(self, request):
+        """An extension every agent is told of, so each can tie its keys to
+        the server as it would without cb in between. Success if any agent
+        took it: an agent without the extension still signs."""
+        replies = [self.ask(upstream, request) for upstream in self.upstreams]
+        for reply in replies:
+            if reply and reply[0] != SSH_AGENT_FAILURE:
+                return reply
+        return bytes([SSH_AGENT_FAILURE])
 
 
-def serve_ssh_connection(conn, upstream, allowed, token=None):
-    """One connection from a box, answered through filter_agent_request with
-    the host's agent at `upstream` behind it. Over TCP it has to open with
-    `token` first."""
+def serve_ssh_connection(conn, upstreams, allowed, token=None):
+    """One connection from a box, answered by an AgentRouter in front of the
+    host's agents. Over TCP it has to open with `token` first."""
     with conn:
         if token is not None and not read_token(conn, token):
             print("ssh filter: a connection without the token, closed")
             return
-        agent = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        with agent:
-            try:
-                agent.connect(upstream)
-            except OSError as error:
-                print("ssh filter: cannot reach the agent at {}: {}".format(
-                    upstream, error))
-                return
-
-            def ask(request):
-                agent.sendall(agent_message(request))
-                reply = read_agent_message(agent)
-                if reply is None:
-                    raise OSError("the agent at {} hung up".format(upstream))
-                return reply
-
-            try:
-                while True:
-                    request = read_agent_message(conn)
-                    if request is None:
-                        return
-                    conn.sendall(agent_message(filter_agent_request(request, ask, allowed)))
-            except OSError as error:
-                print("ssh filter: {}".format(error))
+        router = AgentRouter(upstreams, allowed)
+        try:
+            while True:
+                request = read_agent_message(conn)
+                if request is None:
+                    return
+                conn.sendall(agent_message(router.answer(request)))
+        except OSError as error:
+            print("ssh filter: {}".format(error))
+        finally:
+            router.close()
 
 
-def ssh_upstream():
-    """The host's agent, which the filter passes requests on to."""
-    path = os.environ.get("SSH_AUTH_SOCK")
-    if not path:
-        raise UsageError("--ssh needs an ssh agent on the host: SSH_AUTH_SOCK is not set")
-    if not DRY_RUN and not os.path.exists(path):
-        raise UsageError("--ssh: no ssh agent at {} (SSH_AUTH_SOCK)".format(path))
-    return path
+# A name no Host pattern but `*` matches, to ask `ssh -G` what every host gets.
+SSH_ANY_HOST = "cb-any-host.invalid"
 
 
-def warn_missing_ssh_keys(upstream, allowed):
-    """Say which of the keys a box was given the host's agent does not hold.
+def ssh_config_hosts(path, seen=None):
+    """The host names spelled out in the ssh config at `path` and the files
+    it includes: what `Host` lines name without a wildcard or a negation."""
+    seen = set() if seen is None else seen
+    if path in seen:
+        return []
+    seen.add(path)
+    try:
+        with open(path) as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return []
+    hosts = []
+    for line in lines:
+        # ssh takes `Host=name` too. A line shlex cannot split is one ssh
+        # would refuse as well; it names no host here.
+        keyword, _, rest = line.strip().replace("=", " ", 1).partition(" ")
+        try:
+            words = [keyword] + shlex.split(rest, comments=True)
+        except ValueError:
+            continue
+        if len(words) < 2:
+            continue
+        keyword = keyword.lower()
+        if keyword == "host":
+            hosts += [
+                word for word in words[1:]
+                if not word.startswith("!") and not any(c in word for c in "*?")
+            ]
+        elif keyword == "include":
+            for pattern in words[1:]:
+                pattern = os.path.expanduser(pattern)
+                if not os.path.isabs(pattern):
+                    pattern = os.path.join(os.path.expanduser("~/.ssh"), pattern)
+                for included in sorted(glob.glob(pattern)):
+                    hosts += ssh_config_hosts(included, seen)
+    return hosts
+
+
+def identity_agent(host):
+    """The agent `ssh -G` says ssh would use for `host`, or None for the
+    default one or none at all."""
+    try:
+        result = subprocess.run(
+            ["ssh", "-G", host], capture_output=True, text=True, timeout=5
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    for line in result.stdout.splitlines():
+        keyword, _, value = line.partition(" ")
+        if keyword.lower() != "identityagent":
+            continue
+        value = value.strip()
+        if value in ("none", "SSH_AUTH_SOCK"):
+            return None
+        if value.startswith("$"):
+            return os.environ.get(value[1:].strip("{}")) or None
+        return value
+    return None
+
+
+def ssh_upstreams():
+    """Every agent on the host ssh could use: $SSH_AUTH_SOCK, then each
+    IdentityAgent the ssh config gives a host - 1Password's, Secretive's -
+    in the order the config names them. Only sockets that exist count."""
+    candidates = [os.environ.get("SSH_AUTH_SOCK")]
+    for host in [SSH_ANY_HOST] + ssh_config_hosts(os.path.expanduser("~/.ssh/config")):
+        candidates.append(identity_agent(host))
+    upstreams = []
+    for path in candidates:
+        if not path:
+            continue
+        path = os.path.expanduser(path)
+        if path not in upstreams and (DRY_RUN or os.path.exists(path)):
+            upstreams.append(path)
+    if not upstreams:
+        raise UsageError(
+            "--ssh needs an ssh agent on the host: neither SSH_AUTH_SOCK nor an "
+            "IdentityAgent in ~/.ssh/config names one that exists"
+        )
+    return upstreams
+
+
+def warn_missing_ssh_keys(upstreams, allowed):
+    """Say which of the keys a box was given no agent on the host holds.
     A warning, not an error: the key may be added before the box needs it."""
     if DRY_RUN:
         return
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as agent:
-            agent.settimeout(5)
-            agent.connect(upstream)
-            agent.sendall(agent_message(bytes([SSH_AGENTC_REQUEST_IDENTITIES])))
-            reply = read_agent_message(agent)
-        if not reply or reply[0] != SSH_AGENT_IDENTITIES_ANSWER:
+    router = AgentRouter(upstreams, None)
+    with contextlib.redirect_stdout(io.StringIO()):
+        try:
+            held = {ssh_fingerprint(blob) for blob, _ in router.identities()}
+        except (ValueError, struct.error):
             return
-        held = set()
-        (count,) = struct.unpack_from(">I", reply, 1)
-        offset = 5
-        for _ in range(count):
-            blob, offset = ssh_string(reply, offset)
-            _, offset = ssh_string(reply, offset)
-            held.add(ssh_fingerprint(blob))
-    except (OSError, ValueError, struct.error):
-        return
+        finally:
+            router.close()
     for fingerprint in sorted(allowed - held):
         print(
-            "cb: --ssh-key {} is not in the host's agent ({})".format(
-                fingerprint, upstream
+            "cb: --ssh-key {} is in none of the host's agents ({})".format(
+                fingerprint, ", ".join(upstreams)
             ),
             file=sys.stderr,
         )
 
 
-def start_ssh_filter(directory, upstream, allowed):
+def start_ssh_filter(directory, upstreams, allowed):
     """Fork off the filter for a box on Linux, listening in `directory`."""
     if DRY_RUN:
-        print("+ ssh filter: {} -> {}".format(directory, upstream))
+        print("+ ssh filter: {} -> {}".format(directory, ", ".join(upstreams)))
         return
     os.makedirs(directory, mode=0o755, exist_ok=True)
     os.chmod(directory, 0o755)
@@ -2629,20 +2758,20 @@ def start_ssh_filter(directory, upstream, allowed):
     fork_server(
         "ssh-filter.log",
         lambda alive: serve_threads(
-            listener, lambda conn: serve_ssh_connection(conn, upstream, allowed), alive
+            listener, lambda conn: serve_ssh_connection(conn, upstreams, allowed), alive
         ),
         cleanup=lambda: shutil.rmtree(directory, ignore_errors=True),
     )
     listener.close()
 
 
-def start_ssh_relay(upstream, allowed):
+def start_ssh_relay(upstreams, allowed):
     """Fork off the filter for a box on the Mac, on the loopback, and return
     the environment cb-entry starts cb-relay with."""
     token = secrets.token_hex(16)
     env = {"SSH_AUTH_SOCK": BOX_SSH_RELAY_SOCK, "CB_SSH_TOKEN": token}
     if DRY_RUN:
-        print("+ ssh filter: 127.0.0.1 -> {}".format(upstream))
+        print("+ ssh filter: 127.0.0.1 -> {}".format(", ".join(upstreams)))
         env["CB_SSH_ADDR"] = MAC_HOST_NAME + ":0"
         return env
     listener = tcp_listener()
@@ -2651,7 +2780,7 @@ def start_ssh_relay(upstream, allowed):
         "ssh-filter.log",
         lambda alive: serve_threads(
             listener,
-            lambda conn: serve_ssh_connection(conn, upstream, allowed, token),
+            lambda conn: serve_ssh_connection(conn, upstreams, allowed, token),
             alive,
         ),
     )
@@ -2685,14 +2814,14 @@ def start_ssh(fingerprints, name):
                 sys.platform
             )
         )
-    upstream = ssh_upstream()
+    upstreams = ssh_upstreams()
     allowed = set(fingerprints) or None
     if allowed:
-        warn_missing_ssh_keys(upstream, allowed)
+        warn_missing_ssh_keys(upstreams, allowed)
     if mac:
-        return [], start_ssh_relay(upstream, allowed)
+        return [], start_ssh_relay(upstreams, allowed)
     directory = runtime_socket_dir("--ssh", "ssh", name, SSH_SOCKET)
-    start_ssh_filter(directory, upstream, allowed)
+    start_ssh_filter(directory, upstreams, allowed)
     return (
         [(directory, BOX_SSH_DIR, False)],
         {"SSH_AUTH_SOCK": "{}/{}".format(BOX_SSH_DIR, SSH_SOCKET)},

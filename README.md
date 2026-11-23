@@ -118,9 +118,13 @@ the config directory the next time cb runs.
 
 `ssh` on macOS, without `ssh-keys`, hands the box the agent OrbStack and
 Docker Desktop offer in their VM, with every key in it. Everywhere else, and
-on macOS with `ssh-keys`, cb puts a filter in front of the host's
-`$SSH_AUTH_SOCK`: the box sees and signs with the listed keys only, or every
-key where none are listed, and cannot add, remove or lock keys. On Linux the
+on macOS with `ssh-keys`, cb puts a filter in front of every agent on the
+host: `$SSH_AUTH_SOCK`, and each `IdentityAgent` that `ssh -G` reports for
+the hosts in `~/.ssh/config` (and for `Host *`), such as 1Password's or
+Secretive's. The box sees their keys as one agent's, and each signature is
+made by the agent that holds the key. It sees and signs with the listed keys
+only, or every key where none are listed, and cannot add, remove or lock
+keys. On Linux the
 filter's socket is mounted; on macOS it is relayed over TCP with a token, like
 the gpg agent, which needs an image from `cb rebuild-image` after this change.
 The filter logs to `~/.local/state/claude-box/ssh-filter.log`.

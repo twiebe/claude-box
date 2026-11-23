@@ -2389,58 +2389,92 @@ class SshKeyTest(unittest.TestCase):
         self.assertEqual(cb.ssh_key_fingerprint(key + ".pub"), printed)
 
 
-class FilterAgentRequestTest(unittest.TestCase):
-    """What the filter lets through to the host's agent, and what not."""
+class AgentRouterTest(unittest.TestCase):
+    """What the filter lets through to the host's agents, and to which."""
 
     def setUp(self):
         self.allowed_blob = ssh_blob(b"ssh-ed25519", b"allowed")
         self.other_blob = ssh_blob(b"ssh-ed25519", b"other")
-        self.allowed = {cb.ssh_fingerprint(self.allowed_blob)}
+        self.second_blob = ssh_blob(b"ssh-ed25519", b"second")
+        self.allowed = {
+            cb.ssh_fingerprint(self.allowed_blob), cb.ssh_fingerprint(self.second_blob)
+        }
         self.asked = []
-        self.reply = identities((self.allowed_blob, b"a"), (self.other_blob, b"o"))
+        self.agents = {
+            "/first": [(self.allowed_blob, b"a"), (self.other_blob, b"o")],
+            "/second": [(self.second_blob, b"s"), (self.allowed_blob, b"dup")],
+        }
 
-    def ask(self, request):
-        self.asked.append(request)
-        return self.reply
+    def ask(self, upstream, request):
+        self.asked.append((upstream, request[0]))
+        if upstream not in self.agents:
+            return None
+        if request[0] == cb.SSH_AGENTC_REQUEST_IDENTITIES:
+            return identities(*self.agents[upstream])
+        if request[0] == cb.SSH_AGENTC_SIGN_REQUEST:
+            return b"\x0esig from " + upstream.encode()
+        return b"\x06"
 
-    def answer(self, request, allowed="default"):
+    def router(self, allowed="default", upstreams=("/first", "/second")):
         allowed = self.allowed if allowed == "default" else allowed
+        return cb.AgentRouter(upstreams, allowed, ask=self.ask)
+
+    def answer(self, request, **kwargs):
         with contextlib.redirect_stdout(io.StringIO()):
-            return cb.filter_agent_request(request, self.ask, allowed)
+            return self.router(**kwargs).answer(request)
 
-    def test_the_list_has_only_the_allowed_keys(self):
+    def test_the_list_joins_the_agents_and_keeps_the_allowed_keys(self):
         reply = self.answer(bytes([cb.SSH_AGENTC_REQUEST_IDENTITIES]))
-        self.assertEqual(reply, identities((self.allowed_blob, b"a")))
+        self.assertEqual(
+            reply, identities((self.allowed_blob, b"a"), (self.second_blob, b"s"))
+        )
 
-    def test_without_a_filter_the_list_is_the_agents(self):
+    def test_without_a_filter_the_list_has_every_key_once(self):
         reply = self.answer(bytes([cb.SSH_AGENTC_REQUEST_IDENTITIES]), allowed=None)
-        self.assertEqual(reply, self.reply)
+        self.assertEqual(
+            reply,
+            identities(
+                (self.allowed_blob, b"a"), (self.other_blob, b"o"), (self.second_blob, b"s")
+            ),
+        )
 
-    def test_an_allowed_key_signs(self):
-        self.reply = b"\x0esig"
-        self.assertEqual(self.answer(sign_request(self.allowed_blob)), b"\x0esig")
+    def test_a_key_is_signed_by_the_agent_that_holds_it(self):
+        router = self.router()
+        router.answer(bytes([cb.SSH_AGENTC_REQUEST_IDENTITIES]))
+        self.assertEqual(router.answer(sign_request(self.second_blob)), b"\x0esig from /second")
+        self.assertEqual(router.answer(sign_request(self.allowed_blob)), b"\x0esig from /first")
 
-    def test_another_key_does_not_sign_and_the_agent_is_not_asked(self):
+    def test_a_sign_request_without_a_list_first_finds_its_agent(self):
+        self.assertEqual(self.answer(sign_request(self.second_blob)), b"\x0esig from /second")
+
+    def test_another_key_does_not_sign_and_no_agent_is_asked(self):
         reply = self.answer(sign_request(self.other_blob))
         self.assertEqual((reply, self.asked), (bytes([cb.SSH_AGENT_FAILURE]), []))
 
-    def test_without_a_filter_any_key_signs(self):
-        self.reply = b"\x0esig"
-        self.assertEqual(self.answer(sign_request(self.other_blob), allowed=None), b"\x0esig")
+    def test_a_key_no_agent_holds_does_not_sign(self):
+        self.allowed.add(cb.ssh_fingerprint(b"\0\0\0\x01xnope"))
+        reply = self.answer(sign_request(b"\0\0\0\x01xnope"))
+        self.assertEqual(reply, bytes([cb.SSH_AGENT_FAILURE]))
 
-    def test_changing_the_agent_is_refused_even_without_a_filter(self):
+    def test_an_agent_that_cannot_be_reached_is_left_out(self):
+        reply = self.answer(
+            bytes([cb.SSH_AGENTC_REQUEST_IDENTITIES]), upstreams=("/gone", "/second")
+        )
+        self.assertEqual(
+            reply, identities((self.second_blob, b"s"), (self.allowed_blob, b"dup"))
+        )
+
+    def test_changing_an_agent_is_refused_even_without_a_filter(self):
         # add identity, remove identity, remove all, lock
         for kind in (17, 18, 19, 22):
             request = bytes([kind]) + ssh_str(self.other_blob)
-            self.assertEqual(
-                self.answer(request, allowed=None), bytes([cb.SSH_AGENT_FAILURE])
-            )
+            self.assertEqual(self.answer(request, allowed=None), bytes([cb.SSH_AGENT_FAILURE]))
         self.assertEqual(self.asked, [])
 
-    def test_session_bind_is_passed_on(self):
-        self.reply = b"\x06"
+    def test_session_bind_goes_to_every_agent(self):
         request = bytes([cb.SSH_AGENTC_EXTENSION]) + ssh_str(b"session-bind@openssh.com")
         self.assertEqual(self.answer(request), b"\x06")
+        self.assertEqual([upstream for upstream, _ in self.asked], ["/first", "/second"])
 
     def test_other_extensions_are_refused(self):
         request = bytes([cb.SSH_AGENTC_EXTENSION]) + ssh_str(b"query")
@@ -2450,6 +2484,93 @@ class FilterAgentRequestTest(unittest.TestCase):
     def test_a_truncated_sign_request_is_refused(self):
         request = bytes([cb.SSH_AGENTC_SIGN_REQUEST]) + b"\0\0\0\x50abc"
         self.assertEqual(self.answer(request), bytes([cb.SSH_AGENT_FAILURE]))
+
+
+class SshUpstreamsTest(unittest.TestCase):
+    """Which agents the filter stands in front of."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+
+    def sock(self, name):
+        path = os.path.join(self.root, name)
+        Path(path).touch()
+        return path
+
+    def test_config_hosts_skip_patterns_and_follow_includes(self):
+        Path(self.root, "extra").write_text("Host included\n")
+        config = Path(self.root, "config")
+        config.write_text(
+            "# Host commented\n"
+            "Host github.com *.corp !bad work\n"
+            "  IdentityAgent \"~/a b/agent.sock\"\n"
+            "Include {}/extr*\n"
+            "Host=eq\n"
+            "Host \"broken\n"
+            "Include {}/config\n".format(self.root, self.root)
+        )
+        self.assertEqual(
+            cb.ssh_config_hosts(str(config)), ["github.com", "work", "included", "eq"]
+        )
+
+    def ssh_g(self, stdout):
+        self.addCleanup(setattr, cb.subprocess, "run", cb.subprocess.run)
+        cb.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout, "")
+
+    def test_identity_agent_reads_ssh_g(self):
+        self.ssh_g("user me\nidentityagent /Users/me/Library/Group Containers/t/agent.sock\n")
+        self.assertEqual(
+            cb.identity_agent("github.com"), "/Users/me/Library/Group Containers/t/agent.sock"
+        )
+
+    def test_identity_agent_none_and_the_default_are_no_agent_of_their_own(self):
+        for value in ("none", "SSH_AUTH_SOCK"):
+            self.ssh_g("identityagent {}\n".format(value))
+            self.assertIsNone(cb.identity_agent("x"))
+        self.ssh_g("user me\n")
+        self.assertIsNone(cb.identity_agent("x"))
+
+    def test_identity_agent_may_name_a_variable(self):
+        self.ssh_g("identityagent $CB_TEST_AGENT\n")
+        self.addCleanup(os.environ.pop, "CB_TEST_AGENT", None)
+        os.environ["CB_TEST_AGENT"] = "/run/agent"
+        self.assertEqual(cb.identity_agent("x"), "/run/agent")
+
+    def upstreams(self, agents, auth_sock):
+        for name, value in (
+            ("identity_agent", lambda host: agents.get(host)),
+            ("ssh_config_hosts", lambda path: ["github.com", "work"]),
+        ):
+            self.addCleanup(setattr, cb, name, getattr(cb, name))
+            setattr(cb, name, value)
+        saved = os.environ.get("SSH_AUTH_SOCK")
+        self.addCleanup(
+            lambda: os.environ.pop("SSH_AUTH_SOCK", None)
+            if saved is None else os.environ.__setitem__("SSH_AUTH_SOCK", saved)
+        )
+        if auth_sock:
+            os.environ["SSH_AUTH_SOCK"] = auth_sock
+        else:
+            os.environ.pop("SSH_AUTH_SOCK", None)
+        return cb.ssh_upstreams()
+
+    def test_upstreams_are_the_default_agent_then_the_configs_once_each(self):
+        default, onepassword, work = self.sock("d"), self.sock("1p"), self.sock("w")
+        agents = {cb.SSH_ANY_HOST: onepassword, "github.com": onepassword, "work": work}
+        self.assertEqual(self.upstreams(agents, default), [default, onepassword, work])
+
+    def test_agents_that_do_not_exist_are_left_out(self):
+        onepassword = self.sock("1p")
+        agents = {cb.SSH_ANY_HOST: onepassword, "work": os.path.join(self.root, "gone")}
+        self.assertEqual(
+            self.upstreams(agents, os.path.join(self.root, "launchd")), [onepassword]
+        )
+
+    def test_no_agent_at_all_is_refused(self):
+        with self.assertRaises(cb.UsageError):
+            self.upstreams({}, None)
 
 
 class StartSshTest(unittest.TestCase):
@@ -2475,6 +2596,7 @@ class StartSshTest(unittest.TestCase):
             ("start_ssh_relay", lambda u, a: self.relays.append((u, a)) or {"CB_SSH_ADDR": "x"}),
             ("warn_missing_ssh_keys", lambda u, a: None),
             ("image_label", lambda name: self.label),
+            ("identity_agent", lambda host: None),
         ):
             self.addCleanup(setattr, cb, name, getattr(cb, name))
             setattr(cb, name, value)
@@ -2493,7 +2615,7 @@ class StartSshTest(unittest.TestCase):
     def test_mac_with_keys_relays_the_filter(self):
         cb.sys.platform = "darwin"
         self.assertEqual(cb.start_ssh([FINGERPRINT_A], "box"), ([], {"CB_SSH_ADDR": "x"}))
-        self.assertEqual(self.relays, [(self.agent, {FINGERPRINT_A})])
+        self.assertEqual(self.relays, [([self.agent], {FINGERPRINT_A})])
 
     def test_mac_with_keys_and_an_old_image_is_refused(self):
         cb.sys.platform = "darwin"
@@ -2511,7 +2633,7 @@ class StartSshTest(unittest.TestCase):
                 {"SSH_AUTH_SOCK": "/run/cb-ssh/agent.sock"},
             ),
         )
-        self.assertEqual(self.filters, [(directory, self.agent, {FINGERPRINT_A})])
+        self.assertEqual(self.filters, [(directory, [self.agent], {FINGERPRINT_A})])
 
     def test_linux_without_keys_filters_nothing_out(self):
         cb.sys.platform = "linux"
@@ -2535,36 +2657,29 @@ class StartSshTest(unittest.TestCase):
     "needs openssh-client",
 )
 class SshFilterEndToEndTest(unittest.TestCase):
-    """The filter between OpenSSH's own tools and a real ssh-agent."""
+    """The filter between OpenSSH's own tools and two real ssh-agents, the
+    way a Mac has launchd's and 1Password's."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="cbssh")
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.upstream = os.path.join(self.tmp, "up.sock")
-        agent = subprocess.Popen(
-            ["ssh-agent", "-D", "-a", self.upstream],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        self.addCleanup(agent.wait)
-        self.addCleanup(agent.terminate)
-        for _ in range(100):
-            if os.path.exists(self.upstream):
-                break
-            time.sleep(0.02)
+        self.agents = [self.agent("first"), self.agent("second")]
         self.keys = {}
-        for name in ("allowed", "other"):
+        for name, agent in (("allowed", 0), ("other", 0), ("second", 1)):
             key = os.path.join(self.tmp, name)
             subprocess.run(
                 ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", key],
                 check=True,
             )
-            self.ssh(["ssh-add", "-q", key], self.upstream)
+            self.ssh(["ssh-add", "-q", key], self.agents[agent])
             # Only the agent has it now: ssh-keygen -Y sign would otherwise
             # read the file beside the .pub and never ask the agent.
             os.unlink(key)
             self.keys[name] = key
 
-        allowed = {cb.ssh_key_fingerprint(self.keys["allowed"] + ".pub")}
+        allowed = {
+            cb.ssh_key_fingerprint(self.keys[name] + ".pub") for name in ("allowed", "second")
+        }
         self.filtered = os.path.join(self.tmp, "filter.sock")
         listener = cb.unix_listener(self.filtered)
         self.running = True
@@ -2572,7 +2687,7 @@ class SshFilterEndToEndTest(unittest.TestCase):
             target=cb.serve_threads,
             args=(
                 listener,
-                lambda conn: cb.serve_ssh_connection(conn, self.upstream, allowed),
+                lambda conn: cb.serve_ssh_connection(conn, self.agents, allowed),
                 lambda: self.running,
             ),
             kwargs={"poll": 0.05},
@@ -2583,9 +2698,28 @@ class SshFilterEndToEndTest(unittest.TestCase):
         self.addCleanup(thread.join, 5)
         self.addCleanup(setattr, self, "running", False)
 
+    def agent(self, name):
+        path = os.path.join(self.tmp, name + ".sock")
+        agent = subprocess.Popen(
+            ["ssh-agent", "-D", "-a", path],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(agent.wait)
+        self.addCleanup(agent.terminate)
+        for _ in range(100):
+            if os.path.exists(path):
+                break
+            time.sleep(0.02)
+        return path
+
     def ssh(self, argv, sock, check=True):
         env = dict(os.environ, SSH_AUTH_SOCK=sock)
-        return subprocess.run(argv, env=env, capture_output=True, text=True, check=check)
+        # A timeout, so a filter that stops answering fails the test instead
+        # of hanging the suite.
+        return subprocess.run(
+            argv, env=env, capture_output=True, text=True, check=check, timeout=10,
+            stdin=subprocess.DEVNULL,
+        )
 
     def sign(self, name):
         data = os.path.join(self.tmp, "data")
@@ -2595,22 +2729,26 @@ class SshFilterEndToEndTest(unittest.TestCase):
             self.filtered, check=False,
         )
 
-    def test_only_the_allowed_key_is_listed(self):
+    def test_the_allowed_keys_of_both_agents_are_listed(self):
         listed = self.ssh(["ssh-add", "-L"], self.filtered).stdout
         self.assertIn(" allowed", listed)
+        self.assertIn(" second", listed)
         self.assertNotIn(" other", listed)
 
-    def test_the_allowed_key_signs(self):
+    def test_each_allowed_key_signs_through_its_agent(self):
         self.assertEqual(self.sign("allowed").returncode, 0)
+        self.assertEqual(self.sign("second").returncode, 0)
 
     def test_the_other_key_does_not_sign(self):
         self.assertNotEqual(self.sign("other").returncode, 0)
 
     def test_the_box_cannot_remove_keys(self):
         self.ssh(["ssh-add", "-D"], self.filtered, check=False)
-        self.assertEqual(
-            len(self.ssh(["ssh-add", "-L"], self.upstream).stdout.splitlines()), 2
-        )
+        counts = [
+            len(self.ssh(["ssh-add", "-L"], agent).stdout.splitlines())
+            for agent in self.agents
+        ]
+        self.assertEqual(counts, [2, 1])
 
 
 class ConfigSshKeysTest(unittest.TestCase):
