@@ -148,9 +148,9 @@ ENV CLAUDE_CODE_FORCE_SYNC_OUTPUT=1
 #   netcat-openbsd  `nc -zv host port` - whether something answers at all,
 #                   below the protocol curl speaks.
 #   openssh-client  `git push` over ssh, with the host's agent from
-#                   `cb --ssh-agent`; without it git has no ssh to call.
+#                   `cb --ssh`; without it git has no ssh to call.
 #   gnupg           `git commit -S` and `git verify-commit`, with the host's
-#                   agent and public keys from `cb --gpg-agent`; the private
+#                   agent and public keys from `cb --gpg`; the private
 #                   keys stay on the host.
 RUN apt-get update && apt-get install -y --no-install-recommends \
   build-essential \
@@ -572,12 +572,12 @@ COPY --from=task /opt/task/_task /usr/share/zsh/vendor-completions/_task
 # top needs either file: both are read at container start, never during the
 # build. cb-entry is what cb runs as every box's command; it starts cb-dockerd.
 # cb-say is `say`, which a box started with --speak uses to speak on the host.
-# cb-gpg-relay is how a box started with --gpg-agent on the Mac reaches the
-# host's gpg agent.
+# cb-relay is how a box started with --gpg, or with --ssh-key, on the Mac
+# reaches the host's gpg agent or cb's ssh filter.
 COPY --chmod=0755 cb-dockerd /usr/local/bin/cb-dockerd
 COPY --chmod=0755 cb-entry /usr/local/bin/cb-entry
 COPY --chmod=0755 cb-say /usr/local/bin/say
-COPY --chmod=0755 cb-gpg-relay /usr/local/bin/cb-gpg-relay
+COPY --chmod=0755 cb-relay /usr/local/bin/cb-relay
 
 # Skills every box offers, among them /speak, which tells Claude how and when to
 # use `say`. They go to the managed-policy directory for the reason the
@@ -613,3 +613,7 @@ ARG TASK_VERSION
 ARG TOFU_VERSION
 LABEL cb.versions="go=${GO_VERSION},kubectl=${KUBECTL_VERSION},task=${TASK_VERSION},tofu=${TOFU_VERSION},uv=${UV_VERSION}"
 
+# cb-entry starts cb-relay for the ssh filter (CB_SSH_ADDR). cb asks for this
+# before it relies on that on the Mac: an older image would start the box
+# without the agent and say nothing.
+LABEL cb.ssh-relay=1

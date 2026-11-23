@@ -1,25 +1,28 @@
 #!/usr/bin/env node
-// The host's gpg agent as a socket in a claude box started with --gpg-agent on
-// the Mac. cb relays the agent's extra socket over TCP there, since no socket
-// on the Mac's filesystem reaches the VM the box runs in; this offers it at
-// SOCKET again, where gpg looks for its agent. cb-entry starts it.
+// A socket on the Mac's side as a socket in a claude box: the gpg agent of a
+// box started with --gpg, the ssh filter of one started with --ssh-key. cb
+// relays them over TCP there, since no socket on the Mac's filesystem reaches
+// the VM the box runs in; this offers one at SOCKET again, where gpg or ssh
+// looks for its agent. cb-entry starts it.
 //
-// CB_GPG_ADDR is host:port of cb's relay, CB_GPG_TOKEN what every connection
-// has to open with before cb passes it on to the agent.
+// PREFIX names the variables to read: PREFIX_ADDR is host:port of cb's end,
+// PREFIX_TOKEN what every connection has to open with before cb passes it on.
+// CB_GPG for gpg, CB_SSH for ssh.
 //
 // Node rather than socat: it is in the image already, and the token has to go
-// out ahead of gpg's own bytes.
+// out ahead of the client's own bytes.
 
 "use strict";
 const fs = require("fs");
 const net = require("net");
 
 const path = process.argv[2];
-const addr = process.env.CB_GPG_ADDR || "";
-const token = process.env.CB_GPG_TOKEN || "";
+const prefix = process.argv[3] || "";
+const addr = process.env[prefix + "_ADDR"] || "";
+const token = process.env[prefix + "_TOKEN"] || "";
 const colon = addr.lastIndexOf(":");
-if (!path || colon < 0 || !token) {
-  console.error("cb-gpg-relay: usage: cb-gpg-relay SOCKET, with CB_GPG_ADDR and CB_GPG_TOKEN set");
+if (!path || !prefix || colon < 0 || !token) {
+  console.error("cb-relay: usage: cb-relay SOCKET PREFIX, with PREFIX_ADDR and PREFIX_TOKEN set");
   process.exit(2);
 }
 const host = addr.slice(0, colon);
@@ -46,7 +49,7 @@ const server = net.createServer((local) => {
   };
   local.on("error", close);
   remote.on("error", (error) => {
-    console.error("cb-gpg-relay: " + addr + ": " + error.message);
+    console.error("cb-relay: " + addr + ": " + error.message);
     close();
   });
 });

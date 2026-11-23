@@ -13,7 +13,10 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import socket
+import struct
+import subprocess
 import tempfile
 import threading
 import time
@@ -33,6 +36,10 @@ def _load_cb():
 
 
 cb = _load_cb()
+
+# Two well-formed fingerprints, of no key in particular.
+FINGERPRINT_A = "SHA256:" + "A" * 43
+FINGERPRINT_B = "SHA256:" + "B" * 43
 
 
 def setUpModule():
@@ -614,27 +621,43 @@ class ExtractFlagsTest(unittest.TestCase):
         flags, rest = cb.extract_flags(["--docker"])
         self.assertEqual((flags["docker"], rest), (True, []))
 
-    def test_ssh_agent_sets_the_toggle(self):
-        flags, rest = cb.extract_flags(["--ssh-agent"])
-        self.assertIs(flags["ssh-agent"], True)
+    def test_ssh_sets_the_toggle(self):
+        flags, rest = cb.extract_flags(["--ssh"])
+        self.assertIs(flags["ssh"], True)
         self.assertEqual(rest, [])
 
-    def test_no_ssh_agent_clears_the_toggle(self):
-        flags, _ = cb.extract_flags(["--no-ssh-agent"])
-        self.assertIs(flags["ssh-agent"], False)
+    def test_no_ssh_clears_the_toggle(self):
+        flags, _ = cb.extract_flags(["--no-ssh"])
+        self.assertIs(flags["ssh"], False)
 
-    def test_ssh_agent_is_unset_without_the_flag(self):
+    def test_ssh_is_unset_without_the_flag(self):
         flags, _ = cb.extract_flags([])
-        self.assertIsNone(flags["ssh-agent"])
+        self.assertIsNone(flags["ssh"])
 
-    def test_gpg_agent_sets_the_toggle(self):
-        flags, rest = cb.extract_flags(["--gpg-agent"])
-        self.assertIs(flags["gpg-agent"], True)
+    def test_ssh_agent_is_the_old_name_of_ssh(self):
+        self.assertIs(cb.extract_flags(["--ssh-agent"])[0]["ssh"], True)
+        self.assertIs(cb.extract_flags(["--no-ssh-agent"])[0]["ssh"], False)
+
+    def test_ssh_key_collects_its_values(self):
+        flags, rest = cb.extract_flags(["--ssh-key", "a.pub", "-c", "--ssh-key", "b.pub"])
+        self.assertEqual((flags["ssh_keys"], rest), (["a.pub", "b.pub"], ["-c"]))
+
+    def test_ssh_key_needs_a_value(self):
+        with self.assertRaises(cb.UsageError):
+            cb.extract_flags(["--ssh-key"])
+
+    def test_gpg_sets_the_toggle(self):
+        flags, rest = cb.extract_flags(["--gpg"])
+        self.assertIs(flags["gpg"], True)
         self.assertEqual(rest, [])
 
-    def test_no_gpg_agent_clears_the_toggle(self):
-        flags, _ = cb.extract_flags(["--no-gpg-agent"])
-        self.assertIs(flags["gpg-agent"], False)
+    def test_no_gpg_clears_the_toggle(self):
+        flags, _ = cb.extract_flags(["--no-gpg"])
+        self.assertIs(flags["gpg"], False)
+
+    def test_gpg_agent_is_the_old_name_of_gpg(self):
+        self.assertIs(cb.extract_flags(["--gpg-agent"])[0]["gpg"], True)
+        self.assertIs(cb.extract_flags(["--no-gpg-agent"])[0]["gpg"], False)
 
     def test_speak_sets_the_toggle(self):
         flags, rest = cb.extract_flags(["--speak"])
@@ -1677,9 +1700,13 @@ class RunArgvTest(unittest.TestCase):
             any(cb.BOX_SSH_AUTH_SOCK in m for m in flag_values(self.argv, "--mount"))
         )
 
-    def test_ssh_agent_mounts_the_socket_and_points_ssh_at_it(self):
+    def test_ssh_mounts_and_env_are_passed_through(self):
         argv = cb.run_argv(
-            self.workspace, False, [], ["zsh"], tty=False, agent_socket="/host/agent"
+            self.workspace, False, [], ["zsh"], tty=False,
+            ssh=(
+                [("/host/agent", cb.BOX_SSH_AUTH_SOCK, False)],
+                {"SSH_AUTH_SOCK": cb.BOX_SSH_AUTH_SOCK},
+            ),
         )
         self.assertIn(
             "type=bind,source=/host/agent,target=" + cb.BOX_SSH_AUTH_SOCK,
@@ -1882,29 +1909,72 @@ class CmdRunTest(unittest.TestCase):
         # Persisting is `cb config`'s job; a flag must not change the next run.
         self.addCleanup(setattr, cb.sys, "platform", cb.sys.platform)
         cb.sys.platform = "darwin"
-        cb.cmd_run(self.flags(docker=True, force=True, **{"ssh-agent": True}), [])
+        cb.cmd_run(self.flags(docker=True, force=True, ssh=True), [])
         self.assertIn("--privileged", self.replaced[0])
         self.assertEqual(cb.load_settings(cb.settings_path(self.workspace)), {})
 
-    def test_stored_ssh_agent_is_used(self):
+    def test_stored_ssh_is_used(self):
         self.addCleanup(setattr, cb.sys, "platform", cb.sys.platform)
         cb.sys.platform = "darwin"
-        cb.save_settings(cb.settings_path(self.workspace), {"ssh-agent": True}, self.workspace)
+        cb.save_settings(cb.settings_path(self.workspace), {"ssh": True}, self.workspace)
         cb.cmd_run(self.flags(), [])
         self.assertIn("SSH_AUTH_SOCK=" + cb.BOX_SSH_AUTH_SOCK, flag_values(self.replaced[0], "--env"))
 
-    def test_no_ssh_agent_flag_beats_the_stored_setting(self):
-        cb.save_settings(cb.settings_path(self.workspace), {"ssh-agent": True}, self.workspace)
-        cb.cmd_run(self.flags(**{"ssh-agent": False}), [])
+    def test_a_stored_ssh_agent_from_before_the_rename_is_used(self):
+        self.addCleanup(setattr, cb.sys, "platform", cb.sys.platform)
+        cb.sys.platform = "darwin"
+        with open(cb.settings_path(self.workspace), "w") as handle:
+            json.dump({"ssh-agent": True}, handle)
+        cb.cmd_run(self.flags(), [])
+        self.assertIn("SSH_AUTH_SOCK=" + cb.BOX_SSH_AUTH_SOCK, flag_values(self.replaced[0], "--env"))
+
+    def test_no_ssh_flag_beats_the_stored_setting(self):
+        cb.save_settings(cb.settings_path(self.workspace), {"ssh": True}, self.workspace)
+        cb.cmd_run(self.flags(ssh=False), [])
         self.assertFalse(
             any("SSH_AUTH_SOCK" in e for e in flag_values(self.replaced[0], "--env"))
         )
 
-    def test_ssh_agent_off_the_mac_stops_before_docker(self):
-        self.addCleanup(setattr, cb.sys, "platform", cb.sys.platform)
-        cb.sys.platform = "linux"
+    def ssh_started(self):
+        started = []
+        self.addCleanup(setattr, cb, "start_ssh", cb.start_ssh)
+        cb.start_ssh = lambda keys, name: started.append(keys) or ([], {"SSH_AUTH_SOCK": "/s"})
+        return started
+
+    def test_ssh_key_turns_ssh_on_with_that_key_only(self):
+        started = self.ssh_started()
+        cb.save_settings(
+            cb.settings_path(self.workspace), {"ssh-keys": [FINGERPRINT_B]}, self.workspace
+        )
+        cb.cmd_run(self.flags(ssh_keys=[FINGERPRINT_A]), [])
+        self.assertEqual(started, [[FINGERPRINT_A]])
+
+    def test_stored_ssh_keys_alone_do_not_turn_ssh_on(self):
+        started = self.ssh_started()
+        cb.save_settings(
+            cb.settings_path(self.workspace), {"ssh-keys": [FINGERPRINT_A]}, self.workspace
+        )
+        cb.cmd_run(self.flags(), [])
+        self.assertEqual(started, [])
+
+    def test_stored_ssh_keys_apply_with_ssh(self):
+        started = self.ssh_started()
+        cb.save_settings(
+            cb.settings_path(self.workspace),
+            {"ssh": True, "ssh-keys": [FINGERPRINT_A]}, self.workspace,
+        )
+        cb.cmd_run(self.flags(), [])
+        self.assertEqual(started, [[FINGERPRINT_A]])
+
+    def test_no_ssh_beats_ssh_key(self):
+        started = self.ssh_started()
+        cb.cmd_run(self.flags(ssh=False, ssh_keys=[FINGERPRINT_A]), [])
+        self.assertEqual(started, [])
+
+    def test_unreadable_ssh_key_stops_before_docker(self):
+        self.ssh_started()
         with self.assertRaises(cb.UsageError):
-            cb.cmd_run(self.flags(**{"ssh-agent": True}), [])
+            cb.cmd_run(self.flags(ssh_keys=[os.path.join(self.root, "nope.pub")]), [])
         self.assertEqual(self.replaced, [])
 
     def test_scratch_volume_is_created_and_mounted(self):
@@ -1951,7 +2021,7 @@ class CmdRunTest(unittest.TestCase):
         mount = ("/host/gnupg", cb.BOX_GNUPG_KEYS, True)
         self.addCleanup(setattr, cb, "start_gpg_agent", cb.start_gpg_agent)
         cb.start_gpg_agent = lambda: ([mount], {})
-        cb.save_settings(cb.settings_path(self.workspace), {"gpg-agent": True}, self.workspace)
+        cb.save_settings(cb.settings_path(self.workspace), {"gpg": True}, self.workspace)
         cb.cmd_run(self.flags(), [])
         self.assertIn(cb.mount_value(mount), flag_values(self.replaced[0], "--mount"))
 
@@ -2243,21 +2313,371 @@ class SpeechSwitchTest(unittest.TestCase):
         self.assertEqual(cb.pick_subcommand(["speech", "off"])[0], "speech")
 
 
-class SshAgentSocketTest(unittest.TestCase):
-    """Only the Mac's way to the agent is known; elsewhere a box that asked for
-    it is refused rather than started without it."""
+def ssh_blob(key_type, body):
+    """A key blob as the agent protocol carries it: the type, then `body`."""
+    return struct.pack(">I", len(key_type)) + key_type + body
+
+
+def ssh_str(data):
+    return struct.pack(">I", len(data)) + data
+
+
+def identities(*keys):
+    """An identities answer listing (blob, comment) pairs."""
+    return (
+        bytes([cb.SSH_AGENT_IDENTITIES_ANSWER])
+        + struct.pack(">I", len(keys))
+        + b"".join(ssh_str(blob) + ssh_str(comment) for blob, comment in keys)
+    )
+
+
+def sign_request(blob):
+    return bytes([cb.SSH_AGENTC_SIGN_REQUEST]) + ssh_str(blob) + ssh_str(b"data") + b"\0\0\0\0"
+
+
+class SshKeyTest(unittest.TestCase):
+    """--ssh-key names a key by fingerprint or by its public key file."""
 
     def setUp(self):
-        self.addCleanup(setattr, cb.sys, "platform", cb.sys.platform)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.blob = ssh_blob(b"ssh-ed25519", ssh_str(b"k" * 32))
+        self.pub = os.path.join(self.tmp.name, "id_test.pub")
+        with open(self.pub, "w") as handle:
+            handle.write("ssh-ed25519 {} me@host\n".format(
+                cb.base64.b64encode(self.blob).decode()))
 
-    def test_mac_uses_the_vms_host_service(self):
-        cb.sys.platform = "darwin"
-        self.assertEqual(cb.ssh_agent_socket(), "/run/host-services/ssh-auth.sock")
+    def test_a_fingerprint_is_taken_as_it_is(self):
+        self.assertEqual(cb.ssh_key_fingerprint(FINGERPRINT_A), FINGERPRINT_A)
 
-    def test_linux_is_refused(self):
-        cb.sys.platform = "linux"
+    def test_a_malformed_fingerprint_is_refused(self):
         with self.assertRaises(cb.UsageError):
-            cb.ssh_agent_socket()
+            cb.ssh_key_fingerprint("SHA256:short")
+
+    def test_a_public_key_file_gives_its_fingerprint(self):
+        self.assertEqual(cb.ssh_key_fingerprint(self.pub), cb.ssh_fingerprint(self.blob))
+
+    def test_a_private_key_file_stands_for_the_pub_beside_it(self):
+        self.assertEqual(
+            cb.ssh_key_fingerprint(self.pub[:-len(".pub")]), cb.ssh_fingerprint(self.blob)
+        )
+
+    def test_a_missing_file_is_refused(self):
+        with self.assertRaises(cb.UsageError):
+            cb.ssh_key_fingerprint(os.path.join(self.tmp.name, "nope.pub"))
+
+    def test_a_file_without_a_key_is_refused(self):
+        with open(self.pub, "w") as handle:
+            handle.write("not a key\n")
+        with self.assertRaises(cb.UsageError):
+            cb.ssh_key_fingerprint(self.pub)
+
+    def test_the_list_must_be_a_list(self):
+        with self.assertRaises(cb.CbError):
+            cb.ssh_key_fingerprints(FINGERPRINT_A)
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "needs ssh-keygen")
+    def test_the_fingerprint_is_the_one_ssh_keygen_prints(self):
+        key = os.path.join(self.tmp.name, "real")
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True
+        )
+        printed = subprocess.run(
+            ["ssh-keygen", "-l", "-f", key + ".pub"], check=True,
+            capture_output=True, text=True,
+        ).stdout.split()[1]
+        self.assertEqual(cb.ssh_key_fingerprint(key + ".pub"), printed)
+
+
+class FilterAgentRequestTest(unittest.TestCase):
+    """What the filter lets through to the host's agent, and what not."""
+
+    def setUp(self):
+        self.allowed_blob = ssh_blob(b"ssh-ed25519", b"allowed")
+        self.other_blob = ssh_blob(b"ssh-ed25519", b"other")
+        self.allowed = {cb.ssh_fingerprint(self.allowed_blob)}
+        self.asked = []
+        self.reply = identities((self.allowed_blob, b"a"), (self.other_blob, b"o"))
+
+    def ask(self, request):
+        self.asked.append(request)
+        return self.reply
+
+    def answer(self, request, allowed="default"):
+        allowed = self.allowed if allowed == "default" else allowed
+        with contextlib.redirect_stdout(io.StringIO()):
+            return cb.filter_agent_request(request, self.ask, allowed)
+
+    def test_the_list_has_only_the_allowed_keys(self):
+        reply = self.answer(bytes([cb.SSH_AGENTC_REQUEST_IDENTITIES]))
+        self.assertEqual(reply, identities((self.allowed_blob, b"a")))
+
+    def test_without_a_filter_the_list_is_the_agents(self):
+        reply = self.answer(bytes([cb.SSH_AGENTC_REQUEST_IDENTITIES]), allowed=None)
+        self.assertEqual(reply, self.reply)
+
+    def test_an_allowed_key_signs(self):
+        self.reply = b"\x0esig"
+        self.assertEqual(self.answer(sign_request(self.allowed_blob)), b"\x0esig")
+
+    def test_another_key_does_not_sign_and_the_agent_is_not_asked(self):
+        reply = self.answer(sign_request(self.other_blob))
+        self.assertEqual((reply, self.asked), (bytes([cb.SSH_AGENT_FAILURE]), []))
+
+    def test_without_a_filter_any_key_signs(self):
+        self.reply = b"\x0esig"
+        self.assertEqual(self.answer(sign_request(self.other_blob), allowed=None), b"\x0esig")
+
+    def test_changing_the_agent_is_refused_even_without_a_filter(self):
+        # add identity, remove identity, remove all, lock
+        for kind in (17, 18, 19, 22):
+            request = bytes([kind]) + ssh_str(self.other_blob)
+            self.assertEqual(
+                self.answer(request, allowed=None), bytes([cb.SSH_AGENT_FAILURE])
+            )
+        self.assertEqual(self.asked, [])
+
+    def test_session_bind_is_passed_on(self):
+        self.reply = b"\x06"
+        request = bytes([cb.SSH_AGENTC_EXTENSION]) + ssh_str(b"session-bind@openssh.com")
+        self.assertEqual(self.answer(request), b"\x06")
+
+    def test_other_extensions_are_refused(self):
+        request = bytes([cb.SSH_AGENTC_EXTENSION]) + ssh_str(b"query")
+        self.assertEqual(self.answer(request), bytes([cb.SSH_AGENT_FAILURE]))
+        self.assertEqual(self.asked, [])
+
+    def test_a_truncated_sign_request_is_refused(self):
+        request = bytes([cb.SSH_AGENTC_SIGN_REQUEST]) + b"\0\0\0\x50abc"
+        self.assertEqual(self.answer(request), bytes([cb.SSH_AGENT_FAILURE]))
+
+
+class StartSshTest(unittest.TestCase):
+    """What a box gets of the host's ssh agent on each platform."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.agent = os.path.join(self.tmp.name, "agent.sock")
+        Path(self.agent).touch()
+        self.filters = []
+        self.relays = []
+        self.label = "1"
+        self.addCleanup(setattr, cb.sys, "platform", cb.sys.platform)
+        for key, value in (("SSH_AUTH_SOCK", self.agent), ("XDG_RUNTIME_DIR", self.tmp.name)):
+            self.addCleanup(
+                lambda key=key, saved=os.environ.get(key): os.environ.pop(key, None)
+                if saved is None else os.environ.__setitem__(key, saved)
+            )
+            os.environ[key] = value
+        for name, value in (
+            ("start_ssh_filter", lambda d, u, a: self.filters.append((d, u, a))),
+            ("start_ssh_relay", lambda u, a: self.relays.append((u, a)) or {"CB_SSH_ADDR": "x"}),
+            ("warn_missing_ssh_keys", lambda u, a: None),
+            ("image_label", lambda name: self.label),
+        ):
+            self.addCleanup(setattr, cb, name, getattr(cb, name))
+            setattr(cb, name, value)
+
+    def test_mac_without_keys_uses_the_vms_host_service(self):
+        cb.sys.platform = "darwin"
+        self.assertEqual(
+            cb.start_ssh([], "box"),
+            (
+                [("/run/host-services/ssh-auth.sock", cb.BOX_SSH_AUTH_SOCK, False)],
+                {"SSH_AUTH_SOCK": cb.BOX_SSH_AUTH_SOCK},
+            ),
+        )
+        self.assertEqual((self.filters, self.relays), ([], []))
+
+    def test_mac_with_keys_relays_the_filter(self):
+        cb.sys.platform = "darwin"
+        self.assertEqual(cb.start_ssh([FINGERPRINT_A], "box"), ([], {"CB_SSH_ADDR": "x"}))
+        self.assertEqual(self.relays, [(self.agent, {FINGERPRINT_A})])
+
+    def test_mac_with_keys_and_an_old_image_is_refused(self):
+        cb.sys.platform = "darwin"
+        self.label = None
+        with self.assertRaises(cb.UsageError):
+            cb.start_ssh([FINGERPRINT_A], "box")
+
+    def test_linux_mounts_the_filters_directory(self):
+        cb.sys.platform = "linux"
+        directory = os.path.join(self.tmp.name, "claude-box", "ssh", "box")
+        self.assertEqual(
+            cb.start_ssh([FINGERPRINT_A], "box"),
+            (
+                [(directory, "/run/cb-ssh", False)],
+                {"SSH_AUTH_SOCK": "/run/cb-ssh/agent.sock"},
+            ),
+        )
+        self.assertEqual(self.filters, [(directory, self.agent, {FINGERPRINT_A})])
+
+    def test_linux_without_keys_filters_nothing_out(self):
+        cb.sys.platform = "linux"
+        cb.start_ssh([], "box")
+        self.assertIsNone(self.filters[0][2])
+
+    def test_no_agent_on_the_host_is_refused(self):
+        cb.sys.platform = "linux"
+        del os.environ["SSH_AUTH_SOCK"]
+        with self.assertRaises(cb.UsageError):
+            cb.start_ssh([], "box")
+
+    def test_other_platforms_are_refused(self):
+        cb.sys.platform = "win32"
+        with self.assertRaises(cb.UsageError):
+            cb.start_ssh([], "box")
+
+
+@unittest.skipUnless(
+    shutil.which("ssh-agent") and shutil.which("ssh-add") and shutil.which("ssh-keygen"),
+    "needs openssh-client",
+)
+class SshFilterEndToEndTest(unittest.TestCase):
+    """The filter between OpenSSH's own tools and a real ssh-agent."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="cbssh")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.upstream = os.path.join(self.tmp, "up.sock")
+        agent = subprocess.Popen(
+            ["ssh-agent", "-D", "-a", self.upstream],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(agent.wait)
+        self.addCleanup(agent.terminate)
+        for _ in range(100):
+            if os.path.exists(self.upstream):
+                break
+            time.sleep(0.02)
+        self.keys = {}
+        for name in ("allowed", "other"):
+            key = os.path.join(self.tmp, name)
+            subprocess.run(
+                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", key],
+                check=True,
+            )
+            self.ssh(["ssh-add", "-q", key], self.upstream)
+            # Only the agent has it now: ssh-keygen -Y sign would otherwise
+            # read the file beside the .pub and never ask the agent.
+            os.unlink(key)
+            self.keys[name] = key
+
+        allowed = {cb.ssh_key_fingerprint(self.keys["allowed"] + ".pub")}
+        self.filtered = os.path.join(self.tmp, "filter.sock")
+        listener = cb.unix_listener(self.filtered)
+        self.running = True
+        thread = threading.Thread(
+            target=cb.serve_threads,
+            args=(
+                listener,
+                lambda conn: cb.serve_ssh_connection(conn, self.upstream, allowed),
+                lambda: self.running,
+            ),
+            kwargs={"poll": 0.05},
+            daemon=True,
+        )
+        thread.start()
+        # Cleanups run last first: stop the loop, then wait for it.
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(setattr, self, "running", False)
+
+    def ssh(self, argv, sock, check=True):
+        env = dict(os.environ, SSH_AUTH_SOCK=sock)
+        return subprocess.run(argv, env=env, capture_output=True, text=True, check=check)
+
+    def sign(self, name):
+        data = os.path.join(self.tmp, "data")
+        Path(data).write_text("x")
+        return self.ssh(
+            ["ssh-keygen", "-Y", "sign", "-n", "git", "-f", self.keys[name] + ".pub", data],
+            self.filtered, check=False,
+        )
+
+    def test_only_the_allowed_key_is_listed(self):
+        listed = self.ssh(["ssh-add", "-L"], self.filtered).stdout
+        self.assertIn(" allowed", listed)
+        self.assertNotIn(" other", listed)
+
+    def test_the_allowed_key_signs(self):
+        self.assertEqual(self.sign("allowed").returncode, 0)
+
+    def test_the_other_key_does_not_sign(self):
+        self.assertNotEqual(self.sign("other").returncode, 0)
+
+    def test_the_box_cannot_remove_keys(self):
+        self.ssh(["ssh-add", "-D"], self.filtered, check=False)
+        self.assertEqual(
+            len(self.ssh(["ssh-add", "-L"], self.upstream).stdout.splitlines()), 2
+        )
+
+
+class ConfigSshKeysTest(unittest.TestCase):
+    """`cb config ssh-keys` and the settings' old names."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name).resolve()
+        self.workspace = str(base / "repo")
+        os.makedirs(self.workspace)
+        isolate_config(self, str(base / "config"))
+        self.addCleanup(setattr, cb, "current_workspace", cb.current_workspace)
+        cb.current_workspace = lambda: self.workspace
+        self.pub = str(base / "k.pub")
+        blob = ssh_blob(b"ssh-ed25519", ssh_str(b"k" * 32))
+        Path(self.pub).write_text(
+            "ssh-ed25519 {} c\n".format(cb.base64.b64encode(blob).decode()))
+
+    def config(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cb.cmd_config({}, list(args))
+        return out.getvalue()
+
+    def stored(self):
+        return cb.load_settings(cb.settings_path(self.workspace))
+
+    def test_keys_are_stored_as_a_list(self):
+        self.config("ssh-keys", "{},{}".format(FINGERPRINT_A, self.pub))
+        self.assertEqual(self.stored()["ssh-keys"], [FINGERPRINT_A, self.pub])
+
+    def test_none_clears_them(self):
+        self.config("ssh-keys", FINGERPRINT_A)
+        self.config("ssh-keys", "none")
+        self.assertEqual(self.stored()["ssh-keys"], [])
+
+    def test_a_bad_key_is_refused_and_nothing_written(self):
+        with self.assertRaises(cb.UsageError):
+            self.config("ssh-keys", "SHA256:nope")
+        self.assertEqual(self.stored(), {})
+
+    def test_show_lists_them(self):
+        self.config("ssh-keys", FINGERPRINT_A)
+        self.assertIn("ssh-keys {} (file)".format(FINGERPRINT_A), self.config("ssh-keys"))
+        self.assertRegex(self.config(), r"ssh-keys\s+SHA256:A+\s+\(file\)")
+
+    def test_unset_shows_none(self):
+        self.assertIn("ssh-keys none (default)", self.config("ssh-keys"))
+
+    def test_old_names_set_the_new_setting(self):
+        self.config("ssh-agent", "true")
+        self.config("gpg-agent", "true")
+        self.assertEqual(
+            (self.stored().get("ssh"), self.stored().get("gpg")), (True, True)
+        )
+
+    def test_a_file_with_old_names_is_rewritten_with_new_ones(self):
+        path = cb.settings_path(self.workspace)
+        os.makedirs(os.path.dirname(path))
+        Path(path).write_text(json.dumps({"ssh-agent": True, "gpg-agent": True}))
+        self.config("speak", "true")
+        stored = json.loads(Path(path).read_text())
+        self.assertEqual(
+            {k: stored.get(k) for k in ("ssh", "gpg", "ssh-agent", "gpg-agent")},
+            {"ssh": True, "gpg": True, "ssh-agent": None, "gpg-agent": None},
+        )
 
 
 class StartGpgAgentTest(unittest.TestCase):

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """claude-box: a fresh container per run, with Claude Code in it."""
 
+import base64
 import hashlib
 import hmac
 import fcntl
@@ -11,6 +12,7 @@ import secrets
 import shlex
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -138,10 +140,27 @@ SETTINGS_VERSION = 1
 SETTINGS_DEFAULTS = {
     "docker": False,
     "force": False,
-    "ssh-agent": False,
-    "gpg-agent": False,
+    "ssh": False,
+    "ssh-keys": [],
+    "gpg": False,
     "speak": False,
 }
+
+# Settings that changed their name, old to new. A file written before the
+# rename still says the old one, and dropping it as unknown would quietly turn
+# the setting off. `cb config` takes the old name too.
+RENAMED_SETTINGS = {"ssh-agent": "ssh", "gpg-agent": "gpg"}
+
+
+def rename_settings(stored):
+    """`stored` with every old setting name replaced by its new one. Where a
+    file has both, the new one wins: it was written later."""
+    renamed = dict(stored)
+    for old, new in RENAMED_SETTINGS.items():
+        if old in renamed:
+            value = renamed.pop(old)
+            renamed.setdefault(new, value)
+    return renamed
 
 
 def read_json(path):
@@ -243,8 +262,10 @@ def load_settings(path):
     Unparseable JSON is treated the same way rather than as an error: the
     defaults are the safe ones, and a stray comma in a hand-edited file must not
     stop a box from starting.
+
+    Old setting names are read as their new ones, so the next write drops them.
     """
-    return read_json(path)
+    return rename_settings(read_json(path))
 
 
 def save_settings(path, overrides, workspace):
@@ -362,7 +383,8 @@ def resolve_settings(stored, overrides, global_stored=None):
     rather than plain values: "docker true" is not actionable, "docker true
     (flag)" tells you the file still says something else.
     """
-    global_stored = global_stored or {}
+    stored = rename_settings(stored)
+    global_stored = rename_settings(global_stored or {})
     resolved = {}
     for key, default in SETTINGS_DEFAULTS.items():
         if overrides.get(key) is not None:
@@ -424,10 +446,16 @@ TOGGLE_FLAGS = {
     "--docker": ("docker", True),
     "--no-docker": ("docker", False),
     "--force": ("force", True),
-    "--ssh-agent": ("ssh-agent", True),
-    "--no-ssh-agent": ("ssh-agent", False),
-    "--gpg-agent": ("gpg-agent", True),
-    "--no-gpg-agent": ("gpg-agent", False),
+    "--ssh": ("ssh", True),
+    "--no-ssh": ("ssh", False),
+    "--gpg": ("gpg", True),
+    "--no-gpg": ("gpg", False),
+    # The names from before --ssh and --gpg, kept so a script or an alias
+    # that has them goes on working.
+    "--ssh-agent": ("ssh", True),
+    "--no-ssh-agent": ("ssh", False),
+    "--gpg-agent": ("gpg", True),
+    "--no-gpg-agent": ("gpg", False),
     "--speak": ("speak", True),
     "--no-speak": ("speak", False),
 }
@@ -446,12 +474,14 @@ VALUE_FLAGS = {
     "-v": "volumes",
     "--volume": "volumes",
     "--port": "ports",
+    "--ssh-key": "ssh_keys",
 }
 
 # What a value flag's value looks like, for the error when it is missing.
 VALUE_FORMS = {
     "volumes": "SRC[:DST][:ro]",
     "ports": "[IP:][HOST:]CONTAINER[/PROTO]",
+    "ssh_keys": "SHA256:FINGERPRINT|PUBLIC_KEY_FILE",
 }
 
 
@@ -510,14 +540,15 @@ def extract_flags(args):
     flags = {
         "docker": None,
         "force": None,
-        "ssh-agent": None,
-        "gpg-agent": None,
+        "ssh": None,
+        "gpg": None,
         "speak": None,
         "yes": False,
         "dry_run": False,
         "help": False,
         "volumes": [],
         "ports": [],
+        "ssh_keys": [],
     }
     rest = []
 
@@ -1670,22 +1701,6 @@ def container_env(docker):
     return env
 
 
-def ssh_agent_socket():
-    """The host-side source to bind for a box that asked for the ssh agent.
-
-    Only the Mac is known: anywhere else the socket and how it reaches a
-    container differ, and a box that silently starts without the agent it was
-    promised fails later and far less clearly than one that refuses here.
-    """
-    if sys.platform == "darwin":
-        return MAC_SSH_AUTH_SOCK
-    raise UsageError(
-        "--ssh-agent is only supported on macOS so far (this is {})".format(
-            sys.platform
-        )
-    )
-
-
 def rootless_podman():
     """Whether `docker` is podman, run by a user other than root.
 
@@ -1777,14 +1792,22 @@ def speak_dir(name):
                 sys.platform
             )
         )
+    return runtime_socket_dir("--speak", "speak", name, SPEAK_SOCKET)
+
+
+def runtime_socket_dir(flag, kind, name, socket_name):
+    """A directory of its own for the socket `socket_name` that `flag` gives
+    the box called `name`, under XDG_RUNTIME_DIR/claude-box/`kind`."""
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     if not runtime or not os.path.isdir(runtime):
-        raise UsageError("--speak needs XDG_RUNTIME_DIR, the session's runtime directory")
-    directory = os.path.join(runtime, "claude-box", "speak", name)
-    if len(os.path.join(directory, SPEAK_SOCKET).encode()) > SOCKET_PATH_MAX:
         raise UsageError(
-            "--speak: the socket path under {} is too long for a unix socket".format(
-                runtime
+            "{} needs XDG_RUNTIME_DIR, the session's runtime directory".format(flag)
+        )
+    directory = os.path.join(runtime, "claude-box", kind, name)
+    if len(os.path.join(directory, socket_name).encode()) > SOCKET_PATH_MAX:
+        raise UsageError(
+            "{}: the socket path under {} is too long for a unix socket".format(
+                flag, runtime
             )
         )
     return directory
@@ -2042,7 +2065,7 @@ def start_speaker(directory, command):
 
 
 # ---------------------------------------------------------------------------
-# The host's gpg agent: `cb --gpg-agent`
+# The host's gpg agent: `cb --gpg`
 #
 # The box signs with the host's agent and never sees a private key. It talks
 # to the agent's extra socket, the one gpg-agent offers for remote use: it
@@ -2053,7 +2076,7 @@ def start_speaker(directory, command):
 # nobody listens behind (OrbStack and Docker Desktop proxy the ssh agent, but
 # nothing else). So there cb relays it over TCP the way it does for `say`: a
 # forked process listens on the Mac's loopback, which both route
-# host.docker.internal to, and cb-gpg-relay in the box offers it as a socket
+# host.docker.internal to, and cb-relay in the box offers it as a socket
 # again. Every connection has to open with a token only the box knows, since
 # anything on the Mac can reach the loopback.
 #
@@ -2091,7 +2114,7 @@ def launch_gpg_agent():
     try:
         run(["gpgconf", "--launch", "gpg-agent"], quiet=True)
     except MissingBinary:
-        raise UsageError("--gpg-agent needs gnupg on the host: gpgconf not found")
+        raise UsageError("--gpg needs gnupg on the host: gpgconf not found")
 
 
 def export_gpg_keys(directory):
@@ -2121,7 +2144,7 @@ def export_gpg_keys(directory):
                 )
         except FileNotFoundError:
             os.unlink(aside)
-            raise UsageError("--gpg-agent needs gnupg on the host: gpg not found")
+            raise UsageError("--gpg needs gnupg on the host: gpg not found")
         if completed.returncode:
             os.unlink(aside)
             raise CbError(
@@ -2204,10 +2227,9 @@ def relay_gpg(conn, agent_socket, token):
             back.join()
 
 
-def serve_gpg(listener, agent_socket, token, alive, poll=1.0):
-    """Relay what arrives on `listener` until `alive()` says the box is gone.
-    A gpg operation holds its connection for as long as it takes, a passphrase
-    prompt included, so each one gets a thread of its own."""
+def serve_threads(listener, handle, alive, poll=1.0):
+    """Hand each connection on `listener` to `handle` in a thread of its own,
+    until `alive()` says the box is gone."""
     listener.settimeout(poll)
     try:
         while alive():
@@ -2216,16 +2238,55 @@ def serve_gpg(listener, agent_socket, token, alive, poll=1.0):
             except socket.timeout:
                 continue
             conn.settimeout(None)
-            threading.Thread(
-                target=relay_gpg, args=(conn, agent_socket, token), daemon=True
-            ).start()
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
     finally:
         listener.close()
 
 
+def serve_gpg(listener, agent_socket, token, alive, poll=1.0):
+    """Relay what arrives on `listener` until `alive()` says the box is gone.
+    A gpg operation holds its connection for as long as it takes, a passphrase
+    prompt included, so each one gets a thread of its own."""
+    serve_threads(
+        listener, lambda conn: relay_gpg(conn, agent_socket, token), alive, poll
+    )
+
+
+def fork_server(log_name, serve, cleanup=None):
+    """Fork off `serve(alive)` for one box and return in the parent.
+
+    Like the speaker, the child has its own session, so a signal to the
+    terminal's process group is not one to it, and ends when the box does:
+    cb execs docker, so once the box's `docker run` exits the child is
+    reparented and `alive()` turns false. It logs to `log_name` in the state
+    directory, having no terminal of its own. `cleanup` runs before it exits.
+    """
+    parent = os.getpid()
+    log = os.path.join(state_dir(), log_name)
+    os.makedirs(state_dir(), exist_ok=True)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if os.fork():
+        return
+
+    try:
+        os.setsid()
+        null = os.open(os.devnull, os.O_RDONLY)
+        out = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.dup2(null, 0)
+        os.dup2(out, 1)
+        os.dup2(out, 2)
+        sys.stdout = os.fdopen(1, "w", buffering=1)
+        serve(lambda: os.getppid() == parent)
+    finally:
+        if cleanup:
+            cleanup()
+        os._exit(0)
+
+
 def start_gpg_relay(agent_socket):
     """Fork off the relay for one box, and return the environment that tells
-    cb-gpg-relay in the box where it is. Like the speaker, it has its own
+    cb-relay in the box where it is. Like the speaker, it has its own
     session and ends when the box does; it logs to gpg-relay.log."""
     token = secrets.token_hex(16)
     if DRY_RUN:
@@ -2237,26 +2298,12 @@ def start_gpg_relay(agent_socket):
         "CB_GPG_ADDR": "{}:{}".format(MAC_HOST_NAME, listener.getsockname()[1]),
         "CB_GPG_TOKEN": token,
     }
-    parent = os.getpid()
-    log = os.path.join(state_dir(), "gpg-relay.log")
-    os.makedirs(state_dir(), exist_ok=True)
-    sys.stdout.flush()
-    sys.stderr.flush()
-    if os.fork():
-        listener.close()
-        return env
-
-    try:
-        os.setsid()
-        null = os.open(os.devnull, os.O_RDONLY)
-        out = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        os.dup2(null, 0)
-        os.dup2(out, 1)
-        os.dup2(out, 2)
-        sys.stdout = os.fdopen(1, "w", buffering=1)
-        serve_gpg(listener, agent_socket, token, lambda: os.getppid() == parent)
-    finally:
-        os._exit(0)
+    fork_server(
+        "gpg-relay.log",
+        lambda alive: serve_gpg(listener, agent_socket, token, alive),
+    )
+    listener.close()
+    return env
 
 
 def start_gpg_agent():
@@ -2269,7 +2316,7 @@ def start_gpg_agent():
     """
     if not (sys.platform == "darwin" or sys.platform.startswith("linux")):
         raise UsageError(
-            "--gpg-agent is only supported on Linux and macOS (this is {})".format(
+            "--gpg is only supported on Linux and macOS (this is {})".format(
                 sys.platform
             )
         )
@@ -2301,8 +2348,359 @@ def start_gpg_agent():
     return mounts, {}
 
 
+# ---------------------------------------------------------------------------
+# The host's ssh agent: `cb --ssh`, `cb --ssh-key KEY`
+#
+# The box signs with the host's agent and never sees a private key. On the Mac
+# a box without --ssh-key gets the agent the way OrbStack and Docker Desktop
+# offer it inside their VM, at MAC_SSH_AUTH_SOCK, with every key it holds.
+#
+# Everywhere else, and on the Mac with --ssh-key, the box talks to a filter cb
+# forks off for it, in front of the host's $SSH_AUTH_SOCK. It lists and signs
+# with the keys --ssh-key names, or all of them where none are named, and
+# refuses the rest of what a client may ask an agent: adding, removing and
+# locking keys among it. On Linux it listens on a socket in a directory
+# mounted in the box. On the Mac it is relayed over TCP the way the gpg agent
+# is, with a token, and cb-relay in the box offers it as a socket again.
+#
+# Which repositories a key may push to is not the agent's to decide: what it
+# signs names no repository. A deploy key per repository, handed to the box
+# with --ssh-key, narrows that on the server.
+# ---------------------------------------------------------------------------
+
+# Where the filter's socket directory is mounted in a box on Linux.
+BOX_SSH_DIR = "/run/cb-ssh"
+SSH_SOCKET = "agent.sock"
+
+# Where cb-relay offers the filter in a box on the Mac, and the label of an
+# image whose cb-entry starts it.
+BOX_SSH_RELAY_SOCK = "/tmp/cb-ssh/agent.sock"
+SSH_RELAY_LABEL = "cb.ssh-relay"
+
+SSH_AGENT_FAILURE = 5
+SSH_AGENTC_REQUEST_IDENTITIES = 11
+SSH_AGENT_IDENTITIES_ANSWER = 12
+SSH_AGENTC_SIGN_REQUEST = 13
+SSH_AGENTC_EXTENSION = 27
+
+# ssh sends this before it signs, to tie the agent to the server it talks to.
+# It changes no key.
+SSH_ALLOWED_EXTENSIONS = (b"session-bind@openssh.com",)
+
+# The most OpenSSH's agent accepts as one message.
+SSH_AGENT_MAX_MESSAGE = 256 * 1024
+
+SSH_FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
+
+
+def ssh_string(data, offset):
+    """The string at `offset` in an agent message, and the offset past it."""
+    if offset + 4 > len(data):
+        raise ValueError("truncated message")
+    (size,) = struct.unpack_from(">I", data, offset)
+    end = offset + 4 + size
+    if end > len(data):
+        raise ValueError("truncated message")
+    return data[offset + 4:end], end
+
+
+def ssh_fingerprint(blob):
+    """A key's fingerprint as `ssh-add -l` and `ssh-keygen -l` print it."""
+    digest = base64.b64encode(hashlib.sha256(blob).digest()).decode()
+    return "SHA256:" + digest.rstrip("=")
+
+
+def read_public_key(path):
+    """The key in the OpenSSH public key file at `path`, as the agent's blob."""
+    with open(path) as handle:
+        for line in handle:
+            fields = line.split()
+            if len(fields) < 2 or fields[0].startswith("#"):
+                continue
+            blob = base64.b64decode(fields[1], validate=True)
+            if ssh_string(blob, 0)[0] == fields[0].encode():
+                return blob
+    raise ValueError("no public key in it")
+
+
+def ssh_key_fingerprint(spec):
+    """The fingerprint an --ssh-key names: SHA256:... as `ssh-add -l` prints
+    it, or the key in a public key file. For a private key file the .pub
+    beside it is read."""
+    if spec.startswith("SHA256:"):
+        if not SSH_FINGERPRINT.fullmatch(spec):
+            raise UsageError("--ssh-key {}: not a SHA256 fingerprint".format(spec))
+        return spec
+    path = os.path.expanduser(spec)
+    if not path.endswith(".pub") and os.path.isfile(path + ".pub"):
+        path += ".pub"
+    try:
+        return ssh_fingerprint(read_public_key(path))
+    except (OSError, ValueError) as error:
+        raise UsageError(
+            "--ssh-key {}: neither a SHA256: fingerprint nor a public key "
+            "file ({})".format(spec, error)
+        )
+
+
+def portable_ssh_key(spec):
+    """An --ssh-key as `cb config` stores it: a file as an absolute path,
+    under home as ~/..., the way mounts are."""
+    if spec.startswith("SHA256:"):
+        return spec
+    return portable_path(os.path.abspath(os.path.expanduser(spec)))
+
+
+def ssh_key_fingerprints(specs):
+    """The fingerprints of the keys a box may use, or [] for all of them.
+
+    A key that cannot be read is an error, not skipped: dropping it would
+    leave a box that was given one key with every key in the agent.
+    """
+    if not isinstance(specs, list):
+        raise CbError("settings: ssh-keys must be a list")
+    return sorted({ssh_key_fingerprint(str(spec)) for spec in specs})
+
+
+def read_exact(conn, size):
+    """`size` bytes from `conn`, or None if it ends first."""
+    data = b""
+    while len(data) < size:
+        chunk = conn.recv(size - len(data))
+        if not chunk:
+            return None
+        data += chunk
+    return data
+
+
+def read_agent_message(conn):
+    """One agent message from `conn`, without its length, or None once the
+    connection ends or sends something no agent would take."""
+    header = read_exact(conn, 4)
+    if header is None:
+        return None
+    (size,) = struct.unpack(">I", header)
+    if not 0 < size <= SSH_AGENT_MAX_MESSAGE:
+        return None
+    return read_exact(conn, size)
+
+
+def agent_message(payload):
+    return struct.pack(">I", len(payload)) + payload
+
+
+def filter_identities(reply, allowed):
+    """An identities answer with only the keys in `allowed` left in it."""
+    (count,) = struct.unpack_from(">I", reply, 1)
+    offset = 5
+    kept = []
+    for _ in range(count):
+        blob, end = ssh_string(reply, offset)
+        _, end = ssh_string(reply, end)
+        if ssh_fingerprint(blob) in allowed:
+            kept.append(reply[offset:end])
+        offset = end
+    return (
+        bytes([SSH_AGENT_IDENTITIES_ANSWER])
+        + struct.pack(">I", len(kept))
+        + b"".join(kept)
+    )
+
+
+def filter_agent_request(request, ask, allowed):
+    """The reply to one request from a box, without its length.
+
+    `ask` passes a request on to the host's agent and returns the reply.
+    `allowed` is the set of fingerprints the box may list and sign with, or
+    None for every key the agent holds. Whatever else the box asks for is
+    refused here and never reaches the agent.
+    """
+    kind = request[0]
+    try:
+        if kind == SSH_AGENTC_REQUEST_IDENTITIES:
+            reply = ask(request)
+            if allowed is not None and reply[:1] == bytes([SSH_AGENT_IDENTITIES_ANSWER]):
+                reply = filter_identities(reply, allowed)
+            return reply
+        if kind == SSH_AGENTC_SIGN_REQUEST:
+            blob, _ = ssh_string(request, 1)
+            if allowed is None or ssh_fingerprint(blob) in allowed:
+                return ask(request)
+        elif kind == SSH_AGENTC_EXTENSION:
+            name, _ = ssh_string(request, 1)
+            if name in SSH_ALLOWED_EXTENSIONS:
+                return ask(request)
+    except (ValueError, struct.error):
+        pass
+    print("ssh filter: refused a request of type {}".format(kind))
+    return bytes([SSH_AGENT_FAILURE])
+
+
+def serve_ssh_connection(conn, upstream, allowed, token=None):
+    """One connection from a box, answered through filter_agent_request with
+    the host's agent at `upstream` behind it. Over TCP it has to open with
+    `token` first."""
+    with conn:
+        if token is not None and not read_token(conn, token):
+            print("ssh filter: a connection without the token, closed")
+            return
+        agent = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        with agent:
+            try:
+                agent.connect(upstream)
+            except OSError as error:
+                print("ssh filter: cannot reach the agent at {}: {}".format(
+                    upstream, error))
+                return
+
+            def ask(request):
+                agent.sendall(agent_message(request))
+                reply = read_agent_message(agent)
+                if reply is None:
+                    raise OSError("the agent at {} hung up".format(upstream))
+                return reply
+
+            try:
+                while True:
+                    request = read_agent_message(conn)
+                    if request is None:
+                        return
+                    conn.sendall(agent_message(filter_agent_request(request, ask, allowed)))
+            except OSError as error:
+                print("ssh filter: {}".format(error))
+
+
+def ssh_upstream():
+    """The host's agent, which the filter passes requests on to."""
+    path = os.environ.get("SSH_AUTH_SOCK")
+    if not path:
+        raise UsageError("--ssh needs an ssh agent on the host: SSH_AUTH_SOCK is not set")
+    if not DRY_RUN and not os.path.exists(path):
+        raise UsageError("--ssh: no ssh agent at {} (SSH_AUTH_SOCK)".format(path))
+    return path
+
+
+def warn_missing_ssh_keys(upstream, allowed):
+    """Say which of the keys a box was given the host's agent does not hold.
+    A warning, not an error: the key may be added before the box needs it."""
+    if DRY_RUN:
+        return
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as agent:
+            agent.settimeout(5)
+            agent.connect(upstream)
+            agent.sendall(agent_message(bytes([SSH_AGENTC_REQUEST_IDENTITIES])))
+            reply = read_agent_message(agent)
+        if not reply or reply[0] != SSH_AGENT_IDENTITIES_ANSWER:
+            return
+        held = set()
+        (count,) = struct.unpack_from(">I", reply, 1)
+        offset = 5
+        for _ in range(count):
+            blob, offset = ssh_string(reply, offset)
+            _, offset = ssh_string(reply, offset)
+            held.add(ssh_fingerprint(blob))
+    except (OSError, ValueError, struct.error):
+        return
+    for fingerprint in sorted(allowed - held):
+        print(
+            "cb: --ssh-key {} is not in the host's agent ({})".format(
+                fingerprint, upstream
+            ),
+            file=sys.stderr,
+        )
+
+
+def start_ssh_filter(directory, upstream, allowed):
+    """Fork off the filter for a box on Linux, listening in `directory`."""
+    if DRY_RUN:
+        print("+ ssh filter: {} -> {}".format(directory, upstream))
+        return
+    os.makedirs(directory, mode=0o755, exist_ok=True)
+    os.chmod(directory, 0o755)
+    path = os.path.join(directory, SSH_SOCKET)
+    if os.path.exists(path):
+        os.unlink(path)
+    try:
+        listener = unix_listener(path)
+    except OSError as error:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise CbError("--ssh: cannot listen at {}: {}".format(path, error))
+    fork_server(
+        "ssh-filter.log",
+        lambda alive: serve_threads(
+            listener, lambda conn: serve_ssh_connection(conn, upstream, allowed), alive
+        ),
+        cleanup=lambda: shutil.rmtree(directory, ignore_errors=True),
+    )
+    listener.close()
+
+
+def start_ssh_relay(upstream, allowed):
+    """Fork off the filter for a box on the Mac, on the loopback, and return
+    the environment cb-entry starts cb-relay with."""
+    token = secrets.token_hex(16)
+    env = {"SSH_AUTH_SOCK": BOX_SSH_RELAY_SOCK, "CB_SSH_TOKEN": token}
+    if DRY_RUN:
+        print("+ ssh filter: 127.0.0.1 -> {}".format(upstream))
+        env["CB_SSH_ADDR"] = MAC_HOST_NAME + ":0"
+        return env
+    listener = tcp_listener()
+    env["CB_SSH_ADDR"] = "{}:{}".format(MAC_HOST_NAME, listener.getsockname()[1])
+    fork_server(
+        "ssh-filter.log",
+        lambda alive: serve_threads(
+            listener,
+            lambda conn: serve_ssh_connection(conn, upstream, allowed, token),
+            alive,
+        ),
+    )
+    listener.close()
+    return env
+
+
+def start_ssh(fingerprints, name):
+    """What a box needs to use the host's ssh agent, as (mounts, env) for
+    run_argv. `fingerprints` are the keys it may use, [] for all of them;
+    `name` names the filter's socket directory on Linux.
+
+    A box that cannot have it is refused here rather than started without it:
+    a push that fails later, inside the box, says far less about why.
+    """
+    mac = sys.platform == "darwin"
+    if mac and not fingerprints:
+        return (
+            [(MAC_SSH_AUTH_SOCK, BOX_SSH_AUTH_SOCK, False)],
+            {"SSH_AUTH_SOCK": BOX_SSH_AUTH_SOCK},
+        )
+    if mac:
+        if not image_label(SSH_RELAY_LABEL):
+            raise UsageError(
+                "--ssh-key needs an image whose cb-entry relays the agent\n"
+                "run: cb rebuild-image"
+            )
+    elif not sys.platform.startswith("linux"):
+        raise UsageError(
+            "--ssh is only supported on Linux and macOS (this is {})".format(
+                sys.platform
+            )
+        )
+    upstream = ssh_upstream()
+    allowed = set(fingerprints) or None
+    if allowed:
+        warn_missing_ssh_keys(upstream, allowed)
+    if mac:
+        return [], start_ssh_relay(upstream, allowed)
+    directory = runtime_socket_dir("--ssh", "ssh", name, SSH_SOCKET)
+    start_ssh_filter(directory, upstream, allowed)
+    return (
+        [(directory, BOX_SSH_DIR, False)],
+        {"SSH_AUTH_SOCK": "{}/{}".format(BOX_SSH_DIR, SSH_SOCKET)},
+    )
+
+
 def run_argv(workspace, docker, mounts, command, tty=None, suffix=None,
-             agent_socket=None, gpg=None, ports=(), podman=False,
+             ssh=None, gpg=None, ports=(), podman=False,
              speaker=None, scratch=False):
     """The whole of a box, as one `docker run`.
 
@@ -2317,8 +2715,8 @@ def run_argv(workspace, docker, mounts, command, tty=None, suffix=None,
     --privileged is what lets dockerd inside the box mount, write cgroups and
     program iptables, so only a box that asked for docker gets those rights.
 
-    `agent_socket` is the host's ssh agent socket, from ssh_agent_socket(), or
-    None for a box that has no business signing anything.
+    `ssh` is what start_ssh() returned, (mounts, env), or None for a box that
+    has no business signing anything.
 
     `gpg` is what start_gpg_agent() returned, (mounts, env), or None for a
     box without the host's gpg agent.
@@ -2389,8 +2787,9 @@ def run_argv(workspace, docker, mounts, command, tty=None, suffix=None,
         argv += ["--mount", "type=volume,source={},target={}".format(source, target)]
     for mount in mounts:
         argv += ["--mount", mount_value(mount)]
-    if agent_socket:
-        argv += ["--mount", mount_value((agent_socket, BOX_SSH_AUTH_SOCK, False))]
+    if ssh:
+        for mount in ssh[0]:
+            argv += ["--mount", mount_value(mount)]
     if gpg:
         for mount in gpg[0]:
             argv += ["--mount", mount_value(mount)]
@@ -2400,8 +2799,8 @@ def run_argv(workspace, docker, mounts, command, tty=None, suffix=None,
         argv += ["--publish", format_port(port)]
 
     env = container_env(docker)
-    if agent_socket:
-        env["SSH_AUTH_SOCK"] = BOX_SSH_AUTH_SOCK
+    if ssh:
+        env.update(ssh[1])
     if gpg:
         env.update(gpg[1])
     if speaker and speaker[0] == "unix":
@@ -2474,8 +2873,19 @@ def hand_over(name, command):
 
 def box_settings(workspace, flags):
     """This box's effective settings: the stored ones, with this run's flags
-    on top. Nothing is written back - that is `cb config`'s job."""
-    overrides = {key: flags[key] for key in SETTINGS_DEFAULTS}
+    on top. Nothing is written back - that is `cb config`'s job.
+
+    --ssh-key replaces the stored keys for this run rather than adding to them,
+    and turns ssh on unless --no-ssh says otherwise: a key to sign with is
+    no use without the agent.
+    """
+    overrides = {
+        key: flags.get(key) for key in SETTINGS_DEFAULTS if key != "ssh-keys"
+    }
+    if flags.get("ssh_keys"):
+        overrides["ssh-keys"] = list(flags["ssh_keys"])
+        if overrides["ssh"] is None:
+            overrides["ssh"] = True
     stored = load_settings(settings_path(workspace))
     return resolve_settings(stored, overrides, load_settings(global_settings_path()))
 
@@ -2583,13 +2993,17 @@ def start(flags, command):
     check_gate(workspace, settings["force"][0])
     mounts = box_mounts(workspace, flags["volumes"])
     ports = box_ports(workspace, flags["ports"])
-    agent_socket = ssh_agent_socket() if settings["ssh-agent"][0] else None
-    # One speaker per container, so two boxes of a checkout each get their own.
-    # Named by hash and suffix only: a socket path has room for about a hundred
-    # bytes, and the directory's name would not fit beside the runtime dir.
+    # Read before anything starts, so a key that cannot be read stops the run
+    # before the image is built.
+    ssh_keys = ssh_key_fingerprints(settings["ssh-keys"][0]) if settings["ssh"][0] else None
+    # One speaker and one ssh filter per container, so two boxes of a checkout
+    # each get their own. Named by hash and suffix only: a socket path has room
+    # for about a hundred bytes, and the directory's name would not fit beside
+    # the runtime dir.
     suffix = secrets.token_hex(2)
+    box_id = "{}-{}".format(path_hash(workspace), suffix)
     speak = settings["speak"][0]
-    speaker_dir = speak_dir("{}-{}".format(path_hash(workspace), suffix)) if speak else None
+    speaker_dir = speak_dir(box_id) if speak else None
     ensure_image()
     check_docker_feature(docker)
     ensure_claude_dir()
@@ -2603,12 +3017,13 @@ def start(flags, command):
             "run `cb update-claude`",
             file=sys.stderr,
         )
-    gpg = start_gpg_agent() if settings["gpg-agent"][0] else None
+    ssh = start_ssh(ssh_keys, box_id) if ssh_keys is not None else None
+    gpg = start_gpg_agent() if settings["gpg"][0] else None
     speaker = start_speaker(speaker_dir, speak_command()) if speak else None
     replace_process(
         run_argv(
             workspace, docker, mounts, command, suffix=suffix,
-            agent_socket=agent_socket, gpg=gpg, ports=ports, podman=rootless_podman(),
+            ssh=ssh, gpg=gpg, ports=ports, podman=rootless_podman(),
             speaker=speaker, scratch=scratch,
         )
     )
@@ -2730,7 +3145,7 @@ def cmd_config(flags, args):
     settings = directory_settings(workspace)
     for key in sorted(settings):
         value, source = settings[key]
-        print("{:<9} {:<6} ({})".format(key, str(value).lower(), source))
+        print("{:<9} {:<6} ({})".format(key, format_setting(value), source))
 
     mounts = directory_mounts(workspace)
     shared = sum(1 for _, origin in mounts if origin == "global")
@@ -2850,24 +3265,55 @@ def global_config(args):
     settings = global_settings()
     for key in sorted(settings):
         value, source = settings[key]
-        print("{:<9} {:<6} ({})".format(key, str(value).lower(), source))
+        print("{:<9} {:<6} ({})".format(key, format_setting(value), source))
     print("{:<9} {:<6} (cb mount --global ls)".format("mounts", len(global_mounts())))
     return 0
 
 
-def show_setting(key, scope="directory"):
-    if scope == "global":
-        settings = global_settings()
-    else:
-        settings = directory_settings(current_workspace())
-    if key not in settings:
+def format_setting(value):
+    """A setting as `cb config` prints it: true/false, or a list's entries
+    separated by commas, the form `cb config KEY VALUE` takes them in."""
+    if isinstance(value, list):
+        return ",".join(str(entry) for entry in value) or "none"
+    return str(value).lower()
+
+
+def parse_setting(key, value):
+    """The stored form of `value` for `key`, as `cb config KEY VALUE` spells
+    it. ssh-keys takes a comma-separated list, or none to clear it; each key
+    is checked now, so a typo is refused here and not at the next start."""
+    if key == "ssh-keys":
+        if value in ("", "none"):
+            return []
+        specs = [spec.strip() for spec in value.split(",") if spec.strip()]
+        for spec in specs:
+            ssh_key_fingerprint(spec)
+        return [portable_ssh_key(spec) for spec in specs]
+    if value not in ("true", "false"):
+        raise UsageError("{} takes true or false, not {}".format(key, value))
+    return value == "true"
+
+
+def setting_name(key):
+    """`key` as a known setting, an old name read as its new one."""
+    key = RENAMED_SETTINGS.get(key, key)
+    if key not in SETTINGS_DEFAULTS:
         raise UsageError(
             "unknown setting: {} (known: {})".format(
                 key, " ".join(sorted(SETTINGS_DEFAULTS))
             )
         )
+    return key
+
+
+def show_setting(key, scope="directory"):
+    key = setting_name(key)
+    if scope == "global":
+        settings = global_settings()
+    else:
+        settings = directory_settings(current_workspace())
     value, source = settings[key]
-    print("{} {} ({})".format(key, str(value).lower(), source))
+    print("{} {} ({})".format(key, format_setting(value), source))
     return 0
 
 
@@ -2876,21 +3322,15 @@ def set_setting(key, value, scope="directory"):
         raise UsageError("mounts are set with `cb mount add|rm`")
     if key == "ports":
         raise UsageError("ports are set with `cb port add|rm`")
-    if key not in SETTINGS_DEFAULTS:
-        raise UsageError(
-            "unknown setting: {} (known: {})".format(
-                key, " ".join(sorted(SETTINGS_DEFAULTS))
-            )
-        )
-    if value not in ("true", "false"):
-        raise UsageError("{} takes true or false, not {}".format(key, value))
+    key = setting_name(key)
+    parsed = parse_setting(key, value)
     if scope == "global":
-        save_global_settings({key: value == "true"})
-        print("{} {} ({})".format(key, value, global_settings_path()))
+        save_global_settings({key: parsed})
+        print("{} {} ({})".format(key, format_setting(parsed), global_settings_path()))
         return 0
     workspace = current_workspace()
-    save_settings(settings_path(workspace), {key: value == "true"}, workspace)
-    print("{} {} ({})".format(key, value, settings_path(workspace)))
+    save_settings(settings_path(workspace), {key: parsed}, workspace)
+    print("{} {} ({})".format(key, format_setting(parsed), settings_path(workspace)))
     return 0
 
 
@@ -3696,10 +4136,11 @@ options
   --port [IP:][HOST:]CONTAINER[/PROTO]
                            publish a port for this run, as docker -p does
   --docker, --no-docker    give the box its own docker daemon
-  --ssh-agent, --no-ssh-agent
-                           hand the box the host's ssh agent (macOS only)
-  --gpg-agent, --no-gpg-agent
-                           hand the box the host's gpg agent and public keys
+  --ssh, --no-ssh          hand the box the host's ssh agent
+  --ssh-key SHA256:FINGERPRINT|PUBLIC_KEY_FILE
+                           only this key of the agent, for this run; repeat
+                           for more; implies --ssh
+  --gpg, --no-gpg          hand the box the host's gpg agent and public keys
   --speak, --no-speak      let `say` in the box speak on the host, through
                            $CB_SPEAK_COMMAND (default: spd-say, say on macOS)
   --force                  allow a box where no tag enables it
@@ -3707,8 +4148,10 @@ options
   --dry-run                print the commands instead of running them
   --                       stop reading options; the rest is claude's
 
-  --docker, --ssh-agent, --gpg-agent, --speak and --force apply to this run
-  only; `cb config KEY true|false` keeps them for every run here
+  --docker, --ssh, --gpg, --speak and --force apply to this run only;
+  `cb config KEY true|false` keeps them for every run here, and
+  `cb config ssh-keys KEY[,KEY...]|none` the keys for --ssh
+  (--ssh-agent and --gpg-agent are the old names of --ssh and --gpg)
 
 image features: {features}
 """.format(features=" ".join(IMAGE_FEATURES))

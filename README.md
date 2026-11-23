@@ -106,12 +106,39 @@ the config directory the next time cb runs.
 | Setting     | Flag                             | Effect                                                                                           |
 | ----------- | -------------------------------- | ------------------------------------------------------------------------------------------------ |
 | `docker`    | `--docker` / `--no-docker`       | Runs a Docker daemon inside the box, as a privileged container. Needs the `docker` image feature. |
-| `ssh-agent` | `--ssh-agent` / `--no-ssh-agent` | Forwards the host's ssh agent, so `git push` over ssh works. Keys stay in the agent. macOS only.  |
-| `gpg-agent` | `--gpg-agent` / `--no-gpg-agent` | Forwards the host's gpg agent and public keys, so `git commit -S` works. Private keys stay on the host. Needs gnupg on the host. Linux and macOS. |
+| `ssh`       | `--ssh` / `--no-ssh`             | Forwards the host's ssh agent, so `git push` over ssh works. Keys stay in the agent. Linux and macOS. |
+| `ssh-keys`  | `--ssh-key KEY` (repeatable)     | Only these keys of the agent, see below. `--ssh-key` implies `--ssh`. |
+| `gpg`       | `--gpg` / `--no-gpg`             | Forwards the host's gpg agent and public keys, so `git commit -S` works. Private keys stay on the host. Needs gnupg on the host. Linux and macOS. |
 | `force`     | `--force`                        | Starts even where no tag allows it.                                                              |
 | `speak`     | `--speak` / `--no-speak`         | Lets `say` in the box speak on the host, see [Speech](#speech-cb---speak). Linux and macOS.       |
 
-`gpg-agent` gives the box the agent's extra socket (`gpgconf --list-dirs
+`--ssh-agent` and `--gpg-agent` still work as the old names of `--ssh` and
+`--gpg`, and settings files that say `ssh-agent` or `gpg-agent` are read as
+`ssh` and `gpg`.
+
+`ssh` on macOS, without `ssh-keys`, hands the box the agent OrbStack and
+Docker Desktop offer in their VM, with every key in it. Everywhere else, and
+on macOS with `ssh-keys`, cb puts a filter in front of the host's
+`$SSH_AUTH_SOCK`: the box sees and signs with the listed keys only, or every
+key where none are listed, and cannot add, remove or lock keys. On Linux the
+filter's socket is mounted; on macOS it is relayed over TCP with a token, like
+the gpg agent, which needs an image from `cb rebuild-image` after this change.
+The filter logs to `~/.local/state/claude-box/ssh-filter.log`.
+
+A key is named by its fingerprint as `ssh-add -l` prints it, or by its public
+key file (a private key file stands for the `.pub` beside it):
+
+```sh
+cb --ssh-key ~/.ssh/deploy_repo.pub                    # this run only
+cb config ssh-keys SHA256:abc...,~/.ssh/github.pub     # every run here
+cb config ssh-keys none                                # every key again
+```
+
+`--ssh-key` replaces the stored keys for that run. The agent cannot limit a
+key to some repositories, since what it signs names none; a deploy key per
+repository, given with `--ssh-key`, does that on the server.
+
+`gpg` gives the box the agent's extra socket (`gpgconf --list-dirs
 agent-extra-socket`), which can sign and decrypt but not export or change keys.
 On Linux the socket is bind-mounted. On macOS a socket on the Mac's filesystem
 does not reach the VM the box runs in, so cb relays it over TCP on the Mac's

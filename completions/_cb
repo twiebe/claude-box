@@ -31,8 +31,8 @@ features=(docker ffmpeg go kubernetes openscad pandoc playwright-deps python rus
 
 if (( CURRENT == 2 )); then
   _describe -t commands 'cb command' subcommands
-  _values 'option' '--docker' '--no-docker' '--ssh-agent' '--no-ssh-agent' \
-    '--gpg-agent' '--no-gpg-agent' \
+  _values 'option' '--docker' '--no-docker' '--ssh' '--no-ssh' '--ssh-key' \
+    '--gpg' '--no-gpg' \
     '--speak' '--no-speak' '--force' '--dry-run' '--help' \
     '-v' '--volume' '--port'
   return
@@ -82,9 +82,11 @@ case "${words[2]}" in
     local -i at=3
     [[ $words[3] == --global ]] && at=4
     if (( CURRENT == 3 )); then
-      _values 'setting' 'docker' 'force' 'ssh-agent' 'gpg-agent' 'speak' '--prune' '--global'
+      _values 'setting' 'docker' 'force' 'ssh' 'ssh-keys' 'gpg' 'speak' '--prune' '--global'
     elif (( CURRENT == at )); then
-      _values 'setting' 'docker' 'force' 'ssh-agent' 'gpg-agent' 'speak'
+      _values 'setting' 'docker' 'force' 'ssh' 'ssh-keys' 'gpg' 'speak'
+    elif [[ "${words[at]}" == ssh-keys ]] && (( CURRENT == at + 1 )); then
+      _files -g '*.pub'
     elif (( CURRENT == at + 1 )); then
       _values 'value' 'true' 'false'
     fi

@@ -9,9 +9,9 @@
 # without a daemon.
 sudo --preserve-env=CB_DIND /usr/local/bin/cb-dockerd || true
 
-# The host's gpg agent, for a box started with --gpg-agent. On Linux cb mounts
-# the agent's socket at /run/cb-gnupg/S.gpg-agent and it is linked where gpg
-# looks; on the Mac cb relays it over TCP (CB_GPG_ADDR), and cb-gpg-relay turns
+# The host's gpg agent, for a box started with --gpg. On Linux cb mounts the
+# agent's socket at /run/cb-gnupg/S.gpg-agent and it is linked where gpg
+# looks; on the Mac cb relays it over TCP (CB_GPG_ADDR), and cb-relay turns
 # that back into a socket. Either way the socket is in place before the import
 # below runs gpg. no-autostart keeps gpg from quietly starting an agent of its
 # own, without the keys, when the host's cannot be reached: it says so instead.
@@ -21,7 +21,7 @@ sudo --preserve-env=CB_DIND /usr/local/bin/cb-dockerd || true
 if [ -d /run/cb-gnupg/keys ]; then
   mkdir -p -m 700 "$HOME/.gnupg"
   if [ -n "$CB_GPG_ADDR" ]; then
-    cb-gpg-relay "$HOME/.gnupg/S.gpg-agent" 2>>"$HOME/.gnupg/cb-gpg-relay.log" &
+    cb-relay "$HOME/.gnupg/S.gpg-agent" CB_GPG 2>>"$HOME/.gnupg/cb-relay.log" &
     tries=0
     while [ ! -S "$HOME/.gnupg/S.gpg-agent" ] && [ $tries -lt 50 ]; do
       sleep 0.1
@@ -34,6 +34,19 @@ if [ -d /run/cb-gnupg/keys ]; then
     || echo no-autostart >>"$HOME/.gnupg/gpg.conf"
   gpg --batch --quiet --import /run/cb-gnupg/keys/pubring.gpg 2>/dev/null || true
   gpg --batch --quiet --import-ownertrust /run/cb-gnupg/keys/ownertrust.txt 2>/dev/null || true
+fi
+
+# cb's ssh filter, for a box started with --ssh-key on the Mac: relayed over
+# TCP (CB_SSH_ADDR) and offered at $SSH_AUTH_SOCK, which cb has pointed there.
+# On Linux, and without --ssh-key, the socket is mounted and nothing is to do.
+if [ -n "$CB_SSH_ADDR" ] && [ -n "$SSH_AUTH_SOCK" ]; then
+  mkdir -p -m 700 "$(dirname "$SSH_AUTH_SOCK")"
+  cb-relay "$SSH_AUTH_SOCK" CB_SSH 2>>"$(dirname "$SSH_AUTH_SOCK")/relay.log" &
+  tries=0
+  while [ ! -S "$SSH_AUTH_SOCK" ] && [ $tries -lt 50 ]; do
+    sleep 0.1
+    tries=$((tries + 1))
+  done
 fi
 
 exec "$@"
