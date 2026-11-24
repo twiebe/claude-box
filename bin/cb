@@ -973,8 +973,9 @@ def claude_version():
 # ---------------------------------------------------------------------------
 # Toolchain versions
 #
-# uv, Go, OpenTofu and kubectl arrive as images, cdsctl as a GitHub release
-# asset, and the Dockerfile pins each with an ARG that a --build-arg overrides. cb resolves the newest release from
+# uv, Go, OpenTofu and kubectl arrive as images, go-task and cdsctl are built
+# from source, and the Dockerfile pins each with an ARG that a --build-arg
+# overrides. cb resolves the newest release from
 # upstream rather than leaving the tag floating, for the same reason claude-code
 # gets a concrete version: a moving tag is re-resolved on a build cb did not
 # mean to change anything with. `cb update-claude` exists to redo one npm install, and a
@@ -1013,7 +1014,9 @@ def parse_go_version(payload):
 
 def parse_go_proxy_version(payload):
     """The module proxy's @latest, as "v3.54.0". go-task is built from the
-    proxy, so that is the version to ask it for."""
+    proxy, so that is the version to ask it for. cdsctl is built from a git
+    tag, and the proxy knows the cds tags too: unlike GitHub's latest release,
+    which stopped at 0.54.1 when upstream stopped publishing binaries."""
     try:
         return payload["Version"].lstrip("v") or None
     except (TypeError, KeyError, AttributeError):
@@ -1038,8 +1041,8 @@ def parse_github_release(payload):
 TOOLCHAINS = {
     "cds": (
         "CDS_VERSION",
-        "https://api.github.com/repos/ovh/cds/releases/latest",
-        parse_github_release,
+        "https://proxy.golang.org/github.com/ovh/cds/@latest",
+        parse_go_proxy_version,
     ),
     "go": ("GO_VERSION", "https://go.dev/dl/?mode=json", parse_go_version),
     "kubectl": (

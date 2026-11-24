@@ -863,11 +863,12 @@ class ParseVersionTest(unittest.TestCase):
         self.assertEqual(cb.parse_github_release({"tag_name": "v1.37.1"}), "1.37.1")
         self.assertIn("kubectl", cb.TOOLCHAINS)
 
-    def test_reads_cds_from_its_latest_release(self):
-        # The Dockerfile puts the "v" back into the download URL, the same way
-        # it does for kubectl's image tag.
-        self.assertEqual(cb.parse_github_release({"tag_name": "v0.54.1"}), "0.54.1")
-        self.assertIn("cds", cb.TOOLCHAINS)
+    def test_reads_cds_from_the_go_module_proxy(self):
+        # Not GitHub's latest release: that stopped at 0.54.1, too old for a
+        # current server. The Dockerfile puts the "v" back for the git tag.
+        payload = {"Version": "v0.57.0", "Time": "2026-04-15T10:02:59Z"}
+        self.assertEqual(cb.parse_go_proxy_version(payload), "0.57.0")
+        self.assertIn("proxy.golang.org", cb.TOOLCHAINS["cds"][1])
 
     def test_reads_task_from_the_go_module_proxy(self):
         payload = {"Version": "v3.54.0", "Time": "2026-10-01T20:21:39Z"}

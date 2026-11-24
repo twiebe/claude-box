@@ -36,7 +36,7 @@ ARG GO_VERSION=1.26.5
 ARG TOFU_VERSION=1.12.6
 ARG KUBECTL_VERSION=1.37.1
 ARG TASK_VERSION=3.54.0
-ARG CDS_VERSION=0.54.1
+ARG CDS_VERSION=0.57.0
 ARG WITH_GO=0
 ARG WITH_TOFU=0
 ARG WITH_KUBERNETES=0
@@ -78,29 +78,35 @@ FROM node:26-trixie-slim AS kubernetes-0
 RUN mkdir -p /opt/kubernetes
 FROM kubernetes-${WITH_KUBERNETES} AS kubernetes
 
-# cdsctl, the command line of OVHcloud's CDS. The one tool here that comes off
-# a GitHub release: it is in no Debian suite, upstream publishes no image, and
-# `go install` cannot build it - the cds module carries replace directives,
-# which `go install <pkg>@<version>` refuses. The release has no checksums to
-# pin either, so ADD fetches the binary as is.
+# cdsctl, the command line of OVHcloud's CDS, built from source. Upstream's
+# last binary release is 0.54.1 while its tags and servers moved on to 0.57,
+# and a cdsctl that old can start runs but fails on history, status, jobs and
+# events against a current server.
 #
-# Both binaries are static and built without keychain support, because a box
-# has no D-Bus and no secret-tool for the keychain build to talk to: log in
-# with CDS_API_URL and CDS_TOKEN in the environment. That takes a stage per
-# arch, since upstream's plain amd64 asset is the keychain build and its
-# keychain-free twin is -nokeychain, while arm64 has only the one asset, built
-# without it. TARGETARCH is predefined in the global scope, so FROM can use it.
-FROM node:26-trixie-slim AS cds-1-amd64
+# A shallow git clone of the tag rather than the module proxy that go-task
+# comes from: the cds module redirects two of its own packages to
+# subdirectories via replace directives, which `go install <pkg>@<version>`
+# refuses, and those subdirectories carry go.mod files of their own, so the
+# proxy's module zip leaves them out and a build from it cannot resolve them.
+#
+# The flags are those of upstream's cli/cdsctl/Makefile for its -nokeychain
+# variant: static, and without the keychain, because a box has no D-Bus and no
+# secret-tool for the keychain build to talk to. Log in with CDS_API_URL and
+# CDS_TOKEN in the environment. The -X values are what `cdsctl version` shows,
+# and the server compares that version with its own.
+FROM golang:${GO_VERSION}-trixie AS cds-1
 ARG CDS_VERSION
-ADD --chmod=0755 \
-    https://github.com/ovh/cds/releases/download/v${CDS_VERSION}/cdsctl-linux-amd64-nokeychain \
-    /opt/cds/cdsctl
-FROM node:26-trixie-slim AS cds-1-arm64
-ARG CDS_VERSION
-ADD --chmod=0755 \
-    https://github.com/ovh/cds/releases/download/v${CDS_VERSION}/cdsctl-linux-arm64 \
-    /opt/cds/cdsctl
-FROM cds-1-${TARGETARCH} AS cds-1
+RUN git clone --quiet --depth 1 --branch v${CDS_VERSION} \
+      https://github.com/ovh/cds /src/cds \
+    && cd /src/cds/cli/cdsctl \
+    && CGO_ENABLED=0 go build -trimpath -tags nokeychain -ldflags "-s -w \
+         -X github.com/ovh/cds/sdk.VERSION=${CDS_VERSION} \
+         -X github.com/ovh/cds/sdk.GOOS=$(go env GOOS) \
+         -X github.com/ovh/cds/sdk.GOARCH=$(go env GOARCH) \
+         -X github.com/ovh/cds/sdk.GITHASH=$(git rev-parse HEAD) \
+         -X github.com/ovh/cds/sdk.BUILDTIME=$(date -u +%d/%m/%y-%H:%M:%S) \
+         -X github.com/ovh/cds/sdk.BINARY=cdsctl" \
+         -o /opt/cds/cdsctl .
 FROM node:26-trixie-slim AS cds-0
 RUN mkdir -p /opt/cds
 FROM cds-${WITH_CDS} AS cds
@@ -123,8 +129,8 @@ RUN CGO_ENABLED=0 GOBIN=/opt/task go install -trimpath -ldflags='-s -w' \
 # comes from the distro repos - no `wget | sh`, no GitHub release downloads.
 # The only exceptions are claude-code (npm, the whole point of the box) plus uv,
 # Go, OpenTofu and kubectl, all copied out of official images (see above),
-# go-task, built from the Go module proxy in a stage of its own, and cdsctl, the
-# one GitHub release download, for want of any other source.
+# go-task, built from the Go module proxy in a stage of its own, and cdsctl,
+# built from a git clone of its tag in another.
 FROM node:26-trixie-slim
 
 # Feature toggles (WITH_*) default to off, every one of them and every one added
@@ -525,7 +531,7 @@ RUN if [ "$WITH_KUBERNETES" = 1 ]; then \
     fi
 
 # cdsctl, from its stage at the top. Same shape as tofu: a directory on PATH that
-# is empty when the feature is off. A static binary of ~20 MB, so it sits down
+# is empty when the feature is off. A static binary of ~25 MB, so it sits down
 # here where a CDS_VERSION bump invalidates nothing expensive.
 COPY --from=cds /opt/cds /opt/cds
 ENV PATH=/opt/cds:$PATH

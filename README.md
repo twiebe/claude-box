@@ -313,7 +313,7 @@ default:
 
 | Feature           | Adds                                                                     |
 | ----------------- | ------------------------------------------------------------------------ |
-| `cds`             | cdsctl, the CDS command line, newest release at build time               |
+| `cds`             | cdsctl, the CDS command line, built from the newest tag at build time    |
 | `docker`          | docker engine and buildx, for `cb --docker`                              |
 | `ffmpeg`          | ffmpeg                                                                   |
 | `go`              | Go, newest release at build time                                         |
