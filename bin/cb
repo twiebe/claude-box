@@ -592,9 +592,14 @@ def extract_flags(args):
 # ---------------------------------------------------------------------------
 
 IMAGE_FEATURES = (
-    "docker", "ffmpeg", "go", "kubernetes", "openscad", "pandoc",
-    "playwright-deps", "python", "rust", "sqlx", "tofu",
+    "cds", "docker", "ffmpeg", "go", "kubernetes", "openscad", "pandoc",
+    "playwright-deps", "python", "rust", "tofu",
 )
+
+# Features that are no longer features, with what became of them. image.json
+# and an old image's label may still name one; both are dropped quietly, and a
+# flag or `cb image-config` naming one is told where it went.
+RETIRED_FEATURES = {"sqlx": "sqlx-cli is part of rust now"}
 
 # Features that changed their name, old to new. Both image.json and the label of
 # an image built before the rename still say the old one, and dropping it as
@@ -612,6 +617,10 @@ def extract_feature_flags(args):
     overrides = {feature: None for feature in IMAGE_FEATURES}
     rest = []
     for arg in args:
+        name = arg[len("--with-"):] if arg.startswith("--with-") else (
+            arg[len("--without-"):] if arg.startswith("--without-") else None)
+        if name in RETIRED_FEATURES:
+            raise UsageError("{}: {}".format(arg, RETIRED_FEATURES[name]))
         if arg.startswith("--with-") and arg[len("--with-"):] in overrides:
             overrides[arg[len("--with-"):]] = True
         elif arg.startswith("--without-") and arg[len("--without-"):] in overrides:
@@ -622,12 +631,7 @@ def extract_feature_flags(args):
 
 
 def resolve_features(stored, overrides):
-    """Effective feature set: flag beats file beats off.
-
-    sqlx-cli is a cargo build, so it cannot outlive the toolchain: dropping rust
-    drops it too. --with-sqlx without rust is refused rather than resolved,
-    because either answer contradicts something that was asked for.
-    """
+    """Effective feature set: flag beats file beats off."""
 
     features = {}
     for feature in IMAGE_FEATURES:
@@ -637,27 +641,18 @@ def resolve_features(stored, overrides):
             features[feature] = bool(stored[feature])
         else:
             features[feature] = False
-
-    if overrides.get("sqlx") is True and not features["rust"]:
-        raise UsageError("--with-sqlx needs rust; add --with-rust")
-    if not features["rust"]:
-        features["sqlx"] = False
     return features
 
 
 def feature_sources(stored):
     """What the next build gets, as {feature: (value, source)}.
 
-    The image-config counterpart of resolve_settings. A sqlx that is on in the
-    file but cannot be built says why, so the file and the answer disagreeing
-    does not read as a bug.
+    The image-config counterpart of resolve_settings.
     """
     features = resolve_features(stored, {})
     sources = {}
     for feature, value in features.items():
-        if feature == "sqlx" and not features["rust"]:
-            source = "needs rust"
-        elif feature in stored:
+        if feature in stored:
             source = "file"
         else:
             source = "default"
@@ -925,7 +920,8 @@ def image_state_path():
 
 
 def read_image_state():
-    """image.json, with features stored under an old name moved to the new one.
+    """image.json, with features stored under an old name moved to the new one
+    and retired ones dropped.
 
     Every write of the file starts from what this returns, so the old key is
     gone after the next `cb image-config` or rebuild.
@@ -934,6 +930,8 @@ def read_image_state():
     for old, new in RENAMED_FEATURES.items():
         if old in stored and new not in stored:
             stored[new] = stored.pop(old)
+    for retired in RETIRED_FEATURES:
+        stored.pop(retired, None)
     return stored
 
 
@@ -975,8 +973,8 @@ def claude_version():
 # ---------------------------------------------------------------------------
 # Toolchain versions
 #
-# uv, Go, OpenTofu and kubectl arrive as images, and the Dockerfile pins each
-# with an ARG that a --build-arg overrides. cb resolves the newest release from
+# uv, Go, OpenTofu and kubectl arrive as images, cdsctl as a GitHub release
+# asset, and the Dockerfile pins each with an ARG that a --build-arg overrides. cb resolves the newest release from
 # upstream rather than leaving the tag floating, for the same reason claude-code
 # gets a concrete version: a moving tag is re-resolved on a build cb did not
 # mean to change anything with. `cb update-claude` exists to redo one npm install, and a
@@ -1038,6 +1036,11 @@ def parse_github_release(payload):
 # Name to the build arg that pins it and the lookup that answers for it. The
 # name is also the key in the state file, so it stays short and lowercase.
 TOOLCHAINS = {
+    "cds": (
+        "CDS_VERSION",
+        "https://api.github.com/repos/ovh/cds/releases/latest",
+        parse_github_release,
+    ),
     "go": ("GO_VERSION", "https://go.dev/dl/?mode=json", parse_go_version),
     "kubectl": (
         "KUBECTL_VERSION",
@@ -3340,6 +3343,8 @@ def cmd_image_config(flags, args):
 
 
 def check_feature(feature):
+    if feature in RETIRED_FEATURES:
+        raise UsageError("{}: {}".format(feature, RETIRED_FEATURES[feature]))
     if feature not in IMAGE_FEATURES:
         raise UsageError(
             "unknown feature: {} (known: {})".format(feature, " ".join(IMAGE_FEATURES))
@@ -3347,17 +3352,11 @@ def check_feature(feature):
 
 
 def set_feature(stored, feature, value):
-    """Change one feature in image.json, leaving versions and the rest alone.
-
-    Turning sqlx on while rust is off is refused, as --with-sqlx --without-rust
-    is: storing it would print as on and build as off.
-    """
+    """Change one feature in image.json, leaving versions and the rest alone."""
     check_feature(feature)
     if value not in ("true", "false"):
         raise UsageError("{} takes true or false, not {}".format(feature, value))
     enabled = value == "true"
-    if feature == "sqlx" and enabled and not resolve_features(stored, {})["rust"]:
-        raise UsageError("sqlx needs rust; `cb image-config rust true` first")
 
     updated = dict(stored)
     updated[feature] = enabled

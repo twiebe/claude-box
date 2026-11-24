@@ -23,12 +23,12 @@
 # `docker build` in this directory gets, and what cb falls back to when a lookup
 # is down; bump them when the gap gets embarrassing, not routinely.
 #
-# WITH_GO, WITH_TOFU, WITH_KUBERNETES and WITH_PYTHON are global for the same
-# reason. Unlike
-# the other toggles they cannot be a shell condition inside a RUN: all three
+# WITH_GO, WITH_TOFU, WITH_KUBERNETES, WITH_PYTHON and WITH_CDS are global for
+# the same reason. Unlike
+# the other toggles they cannot be a shell condition inside a RUN: all of them
 # arrive by COPY --from, and an `if` would have to copy the payload in and
 # delete it afterwards, which leaves it in the layer. The stage aliases below
-# pick an empty directory instead, so `go`, `tofu` and `kubernetes` name
+# pick an empty directory instead, so `go`, `tofu`, `kubernetes` and `cds` name
 # something either way and the COPY lines further down need no knowledge of the
 # toggle.
 ARG UV_VERSION=0.12.1
@@ -36,10 +36,12 @@ ARG GO_VERSION=1.26.5
 ARG TOFU_VERSION=1.12.6
 ARG KUBECTL_VERSION=1.37.1
 ARG TASK_VERSION=3.54.0
+ARG CDS_VERSION=0.54.1
 ARG WITH_GO=0
 ARG WITH_TOFU=0
 ARG WITH_KUBERNETES=0
 ARG WITH_PYTHON=0
+ARG WITH_CDS=0
 
 # Same shape as tofu below: the uv image is scratch with /uv and /uvx in it.
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv-bin
@@ -76,6 +78,33 @@ FROM node:26-trixie-slim AS kubernetes-0
 RUN mkdir -p /opt/kubernetes
 FROM kubernetes-${WITH_KUBERNETES} AS kubernetes
 
+# cdsctl, the command line of OVHcloud's CDS. The one tool here that comes off
+# a GitHub release: it is in no Debian suite, upstream publishes no image, and
+# `go install` cannot build it - the cds module carries replace directives,
+# which `go install <pkg>@<version>` refuses. The release has no checksums to
+# pin either, so ADD fetches the binary as is.
+#
+# Both binaries are static and built without keychain support, because a box
+# has no D-Bus and no secret-tool for the keychain build to talk to: log in
+# with CDS_API_URL and CDS_TOKEN in the environment. That takes a stage per
+# arch, since upstream's plain amd64 asset is the keychain build and its
+# keychain-free twin is -nokeychain, while arm64 has only the one asset, built
+# without it. TARGETARCH is predefined in the global scope, so FROM can use it.
+FROM node:26-trixie-slim AS cds-1-amd64
+ARG CDS_VERSION
+ADD --chmod=0755 \
+    https://github.com/ovh/cds/releases/download/v${CDS_VERSION}/cdsctl-linux-amd64-nokeychain \
+    /opt/cds/cdsctl
+FROM node:26-trixie-slim AS cds-1-arm64
+ARG CDS_VERSION
+ADD --chmod=0755 \
+    https://github.com/ovh/cds/releases/download/v${CDS_VERSION}/cdsctl-linux-arm64 \
+    /opt/cds/cdsctl
+FROM cds-1-${TARGETARCH} AS cds-1
+FROM node:26-trixie-slim AS cds-0
+RUN mkdir -p /opt/cds
+FROM cds-${WITH_CDS} AS cds
+
 # go-task, the `task` next to just: both are what projects reach for instead of
 # make, and a Taskfile.yml is as common now as a justfile. Not a feature: a
 # checkout with a Taskfile can do nothing without it, and ~45 MB is small next
@@ -93,8 +122,9 @@ RUN CGO_ENABLED=0 GOBIN=/opt/task go install -trimpath -ldflags='-s -w' \
 # and musl costs more there than Alpine's fresher packages gain. Every tool
 # comes from the distro repos - no `wget | sh`, no GitHub release downloads.
 # The only exceptions are claude-code (npm, the whole point of the box) plus uv,
-# Go, OpenTofu and kubectl, all copied out of official images (see above), and
-# go-task, built from the Go module proxy in a stage of its own.
+# Go, OpenTofu and kubectl, all copied out of official images (see above),
+# go-task, built from the Go module proxy in a stage of its own, and cdsctl, the
+# one GitHub release download, for want of any other source.
 FROM node:26-trixie-slim
 
 # Feature toggles (WITH_*) default to off, every one of them and every one added
@@ -334,11 +364,14 @@ ENV PATH=/usr/local/go/bin:/home/node/go/bin:$PATH
 # files that go stale long before the image is rebuilt, and cargo refetches what
 # a project actually needs.
 #
+# Part of the rust feature rather than a feature of its own: a box with Rust
+# is a box that may meet an SQLx schema, and the toggle only ever meant "rust,
+# and remember to also turn this on".
+#
 # Above claude-code for the usual cache reason - this is a from-source build of
 # several minutes and must not be redone for a claude-code release.
 ARG SQLX_VERSION=0.9.0
-ARG WITH_SQLX=0
-RUN if [ "$WITH_SQLX" = 1 ] && [ "$WITH_RUST" = 1 ]; then \
+RUN if [ "$WITH_RUST" = 1 ]; then \
       cargo install sqlx-cli@${SQLX_VERSION} --locked \
         --no-default-features \
         --features rustls,postgres,mysql,sqlite,completions,sqlx-toml \
@@ -491,6 +524,12 @@ RUN if [ "$WITH_KUBERNETES" = 1 ]; then \
       && sudo rm -rf /var/lib/apt/lists/*; \
     fi
 
+# cdsctl, from its stage at the top. Same shape as tofu: a directory on PATH that
+# is empty when the feature is off. A static binary of ~20 MB, so it sits down
+# here where a CDS_VERSION bump invalidates nothing expensive.
+COPY --from=cds /opt/cds /opt/cds
+ENV PATH=/opt/cds:$PATH
+
 # Python: trixie's python3 with pip and venv, uv, and IPython.
 #
 # python3 is marked externally-managed (PEP 668), so a bare `pip3 install`
@@ -600,18 +639,20 @@ COPY skills/ /etc/claude-code/.claude/skills/
 # nothing, so it must not sit above a layer that is expensive to redo.
 ARG WITH_GO
 ARG WITH_TOFU
-LABEL cb.features="docker=${WITH_DOCKER},ffmpeg=${WITH_FFMPEG},go=${WITH_GO},kubernetes=${WITH_KUBERNETES},openscad=${WITH_OPENSCAD},pandoc=${WITH_PANDOC},playwright-deps=${WITH_PLAYWRIGHT_DEPS},python=${WITH_PYTHON},rust=${WITH_RUST},sqlx=${WITH_SQLX},tofu=${WITH_TOFU}"
+ARG WITH_CDS
+LABEL cb.features="cds=${WITH_CDS},docker=${WITH_DOCKER},ffmpeg=${WITH_FFMPEG},go=${WITH_GO},kubernetes=${WITH_KUBERNETES},openscad=${WITH_OPENSCAD},pandoc=${WITH_PANDOC},playwright-deps=${WITH_PLAYWRIGHT_DEPS},python=${WITH_PYTHON},rust=${WITH_RUST},tofu=${WITH_TOFU}"
 
 # Which versions those features came out at. Worth recording now that cb resolves
 # them instead of this file fixing them: "what uv is in the box" otherwise has no
 # answer short of running it. Re-declared because the global ARGs above ended at
 # the first FROM, same as WITH_GO and WITH_TOFU.
 ARG UV_VERSION
+ARG CDS_VERSION
 ARG GO_VERSION
 ARG KUBECTL_VERSION
 ARG TASK_VERSION
 ARG TOFU_VERSION
-LABEL cb.versions="go=${GO_VERSION},kubectl=${KUBECTL_VERSION},task=${TASK_VERSION},tofu=${TOFU_VERSION},uv=${UV_VERSION}"
+LABEL cb.versions="cds=${CDS_VERSION},go=${GO_VERSION},kubectl=${KUBECTL_VERSION},task=${TASK_VERSION},tofu=${TOFU_VERSION},uv=${UV_VERSION}"
 
 # cb-entry starts cb-relay for the ssh filter (CB_SSH_ADDR). cb asks for this
 # before it relies on that on the Mac: an older image would start the box

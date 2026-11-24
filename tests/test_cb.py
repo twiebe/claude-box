@@ -788,29 +788,19 @@ class ResolveFeaturesTest(unittest.TestCase):
         features = cb.resolve_features(stored={"go": False}, overrides={"go": True})
         self.assertIs(features["go"], True)
 
-    def test_dropping_rust_drops_sqlx_with_it(self):
-        # sqlx-cli is a cargo build; without a toolchain there is nothing to
-        # build it with.
-        features = cb.resolve_features(stored={}, overrides={"rust": False})
-        self.assertIs(features["sqlx"], False)
+    def test_sqlx_is_no_feature_of_its_own(self):
+        # sqlx-cli comes with rust. A stored "sqlx" decides nothing.
+        self.assertNotIn("sqlx", cb.IMAGE_FEATURES)
+        features = cb.resolve_features(stored={"sqlx": True}, overrides={})
+        self.assertNotIn("sqlx", features)
 
-    def test_sqlx_can_be_dropped_on_its_own(self):
-        features = cb.resolve_features(stored={"rust": True, "sqlx": True}, overrides={"sqlx": False})
-        self.assertEqual((features["sqlx"], features["rust"]), (False, True))
+    def test_a_sqlx_flag_says_where_it_went(self):
+        for flag in ("--with-sqlx", "--without-sqlx"):
+            with self.assertRaisesRegex(cb.UsageError, "part of rust"):
+                cb.extract_feature_flags([flag])
 
-    def test_asking_for_sqlx_without_rust_is_refused(self):
-        # Silently re-enabling rust would hand back an image the flags said not
-        # to build.
-        with self.assertRaises(cb.UsageError):
-            cb.resolve_features(stored={}, overrides={"rust": False, "sqlx": True})
-
-    def test_asking_for_sqlx_with_rust_off_by_default_is_refused(self):
-        with self.assertRaises(cb.UsageError):
-            cb.resolve_features(stored={}, overrides={"sqlx": True})
-
-    def test_sqlx_with_rust_from_the_file(self):
-        features = cb.resolve_features(stored={"rust": True}, overrides={"sqlx": True})
-        self.assertEqual((features["sqlx"], features["rust"]), (True, True))
+    def test_an_old_label_with_sqlx_still_reads(self):
+        self.assertEqual(cb.parse_feature_label("rust=1,sqlx=1"), {"rust": True})
 
 
 class FeatureLabelTest(unittest.TestCase):
@@ -872,6 +862,12 @@ class ParseVersionTest(unittest.TestCase):
         # stored version stays comparable with the other toolchains.
         self.assertEqual(cb.parse_github_release({"tag_name": "v1.37.1"}), "1.37.1")
         self.assertIn("kubectl", cb.TOOLCHAINS)
+
+    def test_reads_cds_from_its_latest_release(self):
+        # The Dockerfile puts the "v" back into the download URL, the same way
+        # it does for kubectl's image tag.
+        self.assertEqual(cb.parse_github_release({"tag_name": "v0.54.1"}), "0.54.1")
+        self.assertIn("cds", cb.TOOLCHAINS)
 
     def test_reads_task_from_the_go_module_proxy(self):
         payload = {"Version": "v3.54.0", "Time": "2026-10-01T20:21:39Z"}
@@ -1138,15 +1134,15 @@ class ImageConfigTest(unittest.TestCase):
             {"tofu": False, "rust": False, "versions": {"go": "1.26.5"}},
         )
 
-    def test_without_rust_sqlx_reports_why_it_is_off(self):
-        self.image_config("rust", "false")
-        self.assertRegex(self.image_config("sqlx"), r"sqlx\s+false\s+\(needs rust\)")
-
-    def test_refuses_sqlx_without_rust(self):
-        self.image_config("rust", "false")
-        with self.assertRaises(cb.UsageError):
+    def test_refuses_sqlx_and_says_where_it_went(self):
+        with self.assertRaisesRegex(cb.UsageError, "part of rust"):
             self.image_config("sqlx", "true")
         self.assertNotIn("sqlx", self.stored())
+
+    def test_drops_a_stored_sqlx_on_the_next_write(self):
+        self.state.write_text('{"rust": true, "sqlx": true}')
+        self.image_config("tofu", "true")
+        self.assertEqual(self.stored(), {"rust": True, "tofu": True})
 
     def test_refuses_unknown_feature_and_bad_value(self):
         with self.assertRaises(cb.UsageError):

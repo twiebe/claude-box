@@ -27,7 +27,7 @@ subcommands=(
   'mv:move a directory along with what cb keeps about it'
   'speech:turn speech of every box on, off, or pause it'
 )
-features=(docker ffmpeg go kubernetes openscad pandoc playwright-deps python rust sqlx tofu)
+features=(cds docker ffmpeg go kubernetes openscad pandoc playwright-deps python rust tofu)
 
 if (( CURRENT == 2 )); then
   _describe -t commands 'cb command' subcommands

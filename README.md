@@ -313,6 +313,7 @@ default:
 
 | Feature           | Adds                                                                     |
 | ----------------- | ------------------------------------------------------------------------ |
+| `cds`             | cdsctl, the CDS command line, newest release at build time               |
 | `docker`          | docker engine and buildx, for `cb --docker`                              |
 | `ffmpeg`          | ffmpeg                                                                   |
 | `go`              | Go, newest release at build time                                         |
@@ -321,8 +322,7 @@ default:
 | `pandoc`          | pandoc                                                                   |
 | `playwright-deps` | the system libraries Chromium needs for Playwright, not Playwright itself |
 | `python`          | python3, pip, venv, uv and IPython                                       |
-| `rust`            | rustup with stable, clang, cbindgen, cargo-xwin for Windows (MSVC) builds |
-| `sqlx`            | sqlx-cli; needs `rust`                                                   |
+| `rust`            | rustup with stable, clang, cbindgen, sqlx-cli, cargo-xwin for Windows (MSVC) builds |
 | `tofu`            | OpenTofu, newest release at build time                                   |
 
 `cb image-config` only records what the next build should contain. Nothing is
@@ -331,14 +331,13 @@ rebuilt until asked:
 ```sh
 cb image-config                # every feature, and where the image on disk differs
 cb image-config rust true
-cb image-config sqlx true
 cb rebuild-image               # build with the recorded features
 ```
 
 Or in one step, which records the choice as well:
 
 ```sh
-cb rebuild-image --with-rust --with-sqlx --without-go
+cb rebuild-image --with-rust --without-go
 cb rebuild-image --no-cache    # from scratch, e.g. for newer apt packages
 ```
 
