@@ -3053,6 +3053,35 @@ class MountCommandTest(unittest.TestCase):
         self.assertEqual(cb.directory_mounts(self.workspace), [])
         self.assertEqual(len(cb.directory_mounts(self.lib)), 1)
 
+    def test_a_missing_remembered_source_stops_the_box(self):
+        self.mount("add", "../lib")
+        os.rmdir(self.lib)
+        with self.assertRaises(cb.CbError):
+            cb.box_mounts(self.workspace, [])
+
+    def test_skip_missing_drops_a_missing_remembered_source(self):
+        other = os.path.join(self.root, "other")
+        os.mkdir(other)
+        self.mount("--global", "add", "../lib")
+        self.mount("add", "../other")
+        os.rmdir(self.lib)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            mounts = cb.box_mounts(self.workspace, [], skip_missing=True)
+        self.assertEqual(mounts, [(other, "/workspaces/other", False)])
+        self.assertIn(self.lib, err.getvalue())
+
+    def test_skip_missing_still_refuses_a_missing_run_mount(self):
+        with self.assertRaises(cb.CbError):
+            cb.box_mounts(self.workspace, ["../nope"], skip_missing=True)
+
+    def test_skip_missing_mounts_is_a_setting(self):
+        cb.save_global_settings({"skip-missing-mounts": True})
+        self.assertEqual(
+            cb.directory_settings(self.workspace)["skip-missing-mounts"],
+            (True, "global"),
+        )
+
     def test_a_single_file_can_be_mounted(self):
         rc = os.path.join(self.root, "npmrc")
         Path(rc).touch()

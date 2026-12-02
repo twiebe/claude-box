@@ -147,6 +147,7 @@ SETTINGS_DEFAULTS = {
     "ssh-keys": [],
     "gpg": False,
     "speak": False,
+    "skip-missing-mounts": False,
 }
 
 # Settings that changed their name, old to new. A file written before the
@@ -1572,6 +1573,19 @@ def check_targets(mounts, fixed):
                         source, target, taken
                     )
                 )
+
+
+def present_sources(mounts):
+    """`mounts` without those whose source does not exist, each one left out
+    said on stderr."""
+    present = []
+    for mount in mounts:
+        if os.path.exists(mount[0]):
+            present.append(mount)
+        else:
+            print("skipping mount, source does not exist: " + mount[0],
+                  file=sys.stderr)
+    return present
 
 
 def require_sources(mounts):
@@ -3061,9 +3075,16 @@ def directory_mounts(workspace):
     return list(merged.values())
 
 
-def box_mounts(workspace, specs):
-    """Remembered mounts plus this run's, checked before anything starts."""
+def box_mounts(workspace, specs, skip_missing=False):
+    """Remembered mounts plus this run's, checked before anything starts.
+
+    `skip_missing` drops a remembered mount whose source is not on this
+    machine, with a line on stderr, for one config synced to several. A run's
+    own -v is still refused when its source is missing: that is a typo.
+    """
     persistent = [mount for mount, _ in directory_mounts(workspace)]
+    if skip_missing:
+        persistent = present_sources(persistent)
     per_run = [parse_mount(spec, workspace) for spec in specs]
     mounts = merge_mounts(persistent, per_run)
     check_targets(mounts, fixed_targets(workspace))
@@ -3126,7 +3147,9 @@ def start(flags, command):
     docker = settings["docker"][0]
 
     check_gate(workspace, settings["force"][0])
-    mounts = box_mounts(workspace, flags["volumes"])
+    mounts = box_mounts(
+        workspace, flags["volumes"], settings["skip-missing-mounts"][0]
+    )
     ports = box_ports(workspace, flags["ports"])
     # Read before anything starts, so a key that cannot be read stops the run
     # before the image is built.
@@ -3280,14 +3303,14 @@ def cmd_config(flags, args):
     settings = directory_settings(workspace)
     for key in sorted(settings):
         value, source = settings[key]
-        print("{:<9} {:<6} ({})".format(key, format_setting(value), source))
+        print("{:<19} {:<6} ({})".format(key, format_setting(value), source))
 
     mounts = directory_mounts(workspace)
     shared = sum(1 for _, origin in mounts if origin == "global")
-    print("{:<9} {:<6} (cb mount ls{})".format(
+    print("{:<19} {:<6} (cb mount ls{})".format(
         "mounts", len(mounts), ", {} global".format(shared) if shared else ""))
     ports = stored_ports(load_settings(settings_path(workspace)))
-    print("{:<9} {:<6} (cb port ls)".format("ports", len(ports)))
+    print("{:<19} {:<6} (cb port ls)".format("ports", len(ports)))
 
     features = image_features()
     if features is None:
@@ -3396,8 +3419,8 @@ def global_config(args):
     settings = global_settings()
     for key in sorted(settings):
         value, source = settings[key]
-        print("{:<9} {:<6} ({})".format(key, format_setting(value), source))
-    print("{:<9} {:<6} (cb mount --global ls)".format("mounts", len(global_mounts())))
+        print("{:<19} {:<6} ({})".format(key, format_setting(value), source))
+    print("{:<19} {:<6} (cb mount --global ls)".format("mounts", len(global_mounts())))
     return 0
 
 

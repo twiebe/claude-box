@@ -111,6 +111,7 @@ the config directory the next time cb runs.
 | `gpg`       | `--gpg` / `--no-gpg`             | Forwards the host's gpg agent and public keys, so `git commit -S` works. Private keys stay on the host. Needs gnupg on the host. Linux and macOS. |
 | `force`     | `--force`                        | Starts even where no tag allows it.                                                              |
 | `speak`     | `--speak` / `--no-speak`         | Lets `say` in the box speak on the host, see [Speech](#speech-cb---speak). Linux and macOS.       |
+| `skip-missing-mounts` |                        | Skips a remembered mount whose source is not on this machine, with a warning, instead of refusing to start. For one config synced to several machines. `-v` still refuses a missing source. |
 
 `--ssh-agent` and `--gpg-agent` still work as the old names of `--ssh` and
 `--gpg`, and settings files that say `ssh-agent` or `gpg-agent` are read as
@@ -212,6 +213,10 @@ the current directory gets, global mounts marked `(global)`. A global mount of a
 checkout at its usual `/workspaces/<name>` is left out in that checkout, since
 cb mounts it there anyway; any other global mount on the checkout's folder stops
 the box with an error.
+
+A remembered mount whose source is missing stops the box too. When the same
+config is synced to machines that do not all have every directory,
+`cb config --global skip-missing-mounts true` skips those with a warning instead.
 
 Single files can be mounted too. Give them an explicit `DST`, since the
 default `/workspaces/<name>` is rarely where a file belongs. A file mount holds

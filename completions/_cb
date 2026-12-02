@@ -82,9 +82,9 @@ case "${words[2]}" in
     local -i at=3
     [[ $words[3] == --global ]] && at=4
     if (( CURRENT == 3 )); then
-      _values 'setting' 'docker' 'force' 'ssh' 'ssh-keys' 'gpg' 'speak' '--prune' '--global'
+      _values 'setting' 'docker' 'force' 'ssh' 'ssh-keys' 'gpg' 'speak' 'skip-missing-mounts' '--prune' '--global'
     elif (( CURRENT == at )); then
-      _values 'setting' 'docker' 'force' 'ssh' 'ssh-keys' 'gpg' 'speak'
+      _values 'setting' 'docker' 'force' 'ssh' 'ssh-keys' 'gpg' 'speak' 'skip-missing-mounts'
     elif [[ "${words[at]}" == ssh-keys ]] && (( CURRENT == at + 1 )); then
       _files -g '*.pub'
     elif (( CURRENT == at + 1 )); then
