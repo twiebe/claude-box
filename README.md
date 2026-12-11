@@ -130,6 +130,13 @@ filter's socket is mounted; on macOS it is relayed over TCP with a token, like
 the gpg agent, which needs an image from `cb rebuild-image` after this change.
 The filter logs to `~/.local/state/claude-box/ssh-filter.log`.
 
+Where no agent runs on the host, cb starts one for the box, behind the
+filter, and ends it with the box. It holds the keys in `~/.ssh` that need no
+passphrase: the listed ones, found by their `.pub`, or the ones `ssh-add`
+loads by default (`id_ed25519`, `id_rsa`, ...). cb asks for no passphrase. A
+default key that has one is skipped with a warning, and a listed one stops
+the run: start an agent and `ssh-add` it.
+
 A key is named by its fingerprint as `ssh-add -l` prints it, or by its public
 key file (a private key file stands for the `.pub` beside it):
 

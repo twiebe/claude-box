@@ -2565,9 +2565,8 @@ class SshUpstreamsTest(unittest.TestCase):
             self.upstreams(agents, os.path.join(self.root, "launchd")), [onepassword]
         )
 
-    def test_no_agent_at_all_is_refused(self):
-        with self.assertRaises(cb.UsageError):
-            self.upstreams({}, None)
+    def test_no_agent_at_all_is_none(self):
+        self.assertEqual(self.upstreams({}, None), [])
 
 
 class StartSshTest(unittest.TestCase):
@@ -2589,8 +2588,8 @@ class StartSshTest(unittest.TestCase):
             )
             os.environ[key] = value
         for name, value in (
-            ("start_ssh_filter", lambda d, u, a: self.filters.append((d, u, a))),
-            ("start_ssh_relay", lambda u, a: self.relays.append((u, a)) or {"CB_SSH_ADDR": "x"}),
+            ("start_ssh_filter", lambda d, u, a, c=None: self.filters.append((d, u, a))),
+            ("start_ssh_relay", lambda u, a, c=None: self.relays.append((u, a)) or {"CB_SSH_ADDR": "x"}),
             ("warn_missing_ssh_keys", lambda u, a: None),
             ("image_label", lambda name: self.label),
             ("identity_agent", lambda host: None),
@@ -2647,6 +2646,79 @@ class StartSshTest(unittest.TestCase):
         cb.sys.platform = "win32"
         with self.assertRaises(cb.UsageError):
             cb.start_ssh([], "box")
+
+
+@unittest.skipUnless(
+    shutil.which("ssh-agent") and shutil.which("ssh-add") and shutil.which("ssh-keygen"),
+    "needs openssh-client",
+)
+class OwnSshAgentTest(unittest.TestCase):
+    """A host without an agent: the box gets one of its own, with the keys in
+    ~/.ssh that need no passphrase."""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="cbhome")
+        self.addCleanup(shutil.rmtree, self.home, True)
+        os.makedirs(os.path.join(self.home, ".ssh"))
+        saved = os.environ.get("HOME")
+        self.addCleanup(os.environ.__setitem__, "HOME", saved)
+        os.environ["HOME"] = self.home
+        self.stderr = io.StringIO()
+        redirect = contextlib.redirect_stderr(self.stderr)
+        redirect.__enter__()
+        self.addCleanup(redirect.__exit__, None, None, None)
+
+    def key(self, name, passphrase=""):
+        path = os.path.join(self.home, ".ssh", name)
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", passphrase, "-C", name, "-f", path],
+            check=True,
+        )
+        return path
+
+    def start(self, allowed):
+        sock, stop = cb.start_own_ssh_agent(allowed)
+        self.addCleanup(stop)
+        listed = subprocess.run(
+            ["ssh-add", "-L"], env=dict(os.environ, SSH_AUTH_SOCK=sock),
+            capture_output=True, text=True, timeout=10,
+        ).stdout
+        return sorted(line.split()[-1] for line in listed.splitlines())
+
+    def fingerprint(self, path):
+        return cb.ssh_key_fingerprint(path + ".pub")
+
+    def test_a_passphrase_is_told_apart(self):
+        self.assertTrue(cb.ssh_key_unlocked(self.key("plain")))
+        self.assertFalse(cb.ssh_key_unlocked(self.key("locked", "secret")))
+
+    def test_the_default_keys_without_a_passphrase_are_loaded(self):
+        self.key("id_ed25519")
+        self.key("id_rsa", "secret")
+        self.key("other")
+        self.assertEqual(self.start(None), ["id_ed25519"])
+        self.assertIn("id_rsa has a passphrase", self.stderr.getvalue())
+
+    def test_named_keys_are_found_by_fingerprint(self):
+        self.key("id_ed25519")
+        deploy = self.key("deploy")
+        self.assertEqual(self.start({self.fingerprint(deploy)}), ["deploy"])
+
+    def test_a_named_key_with_a_passphrase_is_refused(self):
+        locked = self.key("deploy", "secret")
+        with self.assertRaises(cb.UsageError):
+            cb.start_own_ssh_agent({self.fingerprint(locked)})
+
+    def test_no_key_without_a_passphrase_is_refused(self):
+        self.key("id_ed25519", "secret")
+        with self.assertRaises(cb.UsageError):
+            cb.start_own_ssh_agent(None)
+
+    def test_stopping_ends_the_agent(self):
+        self.key("id_ed25519")
+        sock, stop = cb.start_own_ssh_agent(None)
+        stop()
+        self.assertFalse(os.path.exists(sock))
 
 
 @unittest.skipUnless(

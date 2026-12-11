@@ -14,10 +14,12 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -2719,7 +2721,8 @@ def identity_agent(host):
 def ssh_upstreams():
     """Every agent on the host ssh could use: $SSH_AUTH_SOCK, then each
     IdentityAgent the ssh config gives a host - 1Password's, Secretive's -
-    in the order the config names them. Only sockets that exist count."""
+    in the order the config names them. Only sockets that exist count, so
+    a host without a running agent has none."""
     candidates = [os.environ.get("SSH_AUTH_SOCK")]
     for host in [SSH_ANY_HOST] + ssh_config_hosts(os.path.expanduser("~/.ssh/config")):
         candidates.append(identity_agent(host))
@@ -2730,12 +2733,136 @@ def ssh_upstreams():
         path = os.path.expanduser(path)
         if path not in upstreams and (DRY_RUN or os.path.exists(path)):
             upstreams.append(path)
-    if not upstreams:
-        raise UsageError(
-            "--ssh needs an ssh agent on the host: neither SSH_AUTH_SOCK nor an "
-            "IdentityAgent in ~/.ssh/config names one that exists"
-        )
     return upstreams
+
+
+# A host without an ssh agent, with the keys in ~/.ssh: cb starts an agent of
+# its own for the box, as the filter's one upstream, and loads it with the
+# keys that need no passphrase. Those lie on the disk unlocked anyway, and
+# loading them asks nothing, so no terminal is needed and each box can have
+# its own agent, gone when the box is. A key with a passphrase is left to an
+# agent the user starts: cb does not ask for passphrases.
+
+# The keys `ssh-add` loads when it is named none.
+SSH_DEFAULT_KEYS = ("id_rsa", "id_ecdsa", "id_ecdsa_sk", "id_ed25519", "id_ed25519_sk")
+
+
+def ssh_key_files(allowed):
+    """The private keys in ~/.ssh the box's own agent is to hold: those whose
+    .pub has a fingerprint in `allowed`, or ssh-add's default ones where
+    `allowed` is None."""
+    home = os.path.expanduser("~/.ssh")
+    if allowed is None:
+        paths = [os.path.join(home, name) for name in SSH_DEFAULT_KEYS]
+        return [path for path in paths if os.path.isfile(path)]
+    keys = []
+    for public in sorted(glob.glob(os.path.join(home, "*.pub"))):
+        private = public[:-len(".pub")]
+        if not os.path.isfile(private):
+            continue
+        try:
+            if ssh_fingerprint(read_public_key(public)) in allowed:
+                keys.append(private)
+        except (OSError, ValueError):
+            continue
+    return keys
+
+
+def ssh_key_unlocked(path):
+    """Whether the private key at `path` opens without a passphrase.
+    ssh-keygen tries the empty one and never asks. ValueError for a file
+    that is no key ssh can use at all."""
+    try:
+        result = subprocess.run(
+            ["ssh-keygen", "-y", "-P", "", "-f", path],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ValueError(str(error))
+    if result.returncode == 0:
+        return True
+    if "passphrase" in result.stderr:
+        return False
+    lines = result.stderr.strip().splitlines()
+    raise ValueError(lines[-1] if lines else "ssh-keygen cannot read it")
+
+
+def stop_ssh_agent(pid, directory):
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+    shutil.rmtree(directory, ignore_errors=True)
+
+
+def start_own_ssh_agent(allowed):
+    """Start an ssh agent for one box, holding the keys in ~/.ssh it may use
+    that need no passphrase, and return (its socket, the function that stops
+    it). `allowed` is None for ssh-add's default keys.
+
+    A key the box was given by name that has a passphrase is an error: the
+    box would start without it. One of the default keys is only skipped.
+    """
+    keys, locked = [], []
+    for path in ssh_key_files(allowed):
+        try:
+            (keys if ssh_key_unlocked(path) else locked).append(path)
+        except ValueError as error:
+            print("cb: {} is not loaded: {}".format(path, error), file=sys.stderr)
+    shown = [portable_path(path) for path in locked]
+    if allowed is not None and locked:
+        raise UsageError(
+            "--ssh-key {}: has a passphrase, and no ssh agent runs on the host "
+            "to hold it\nstart one and ssh-add it".format(", ".join(shown))
+        )
+    for path in shown:
+        print(
+            "cb: {} has a passphrase and is not loaded; for it, start an ssh "
+            "agent and ssh-add it".format(path),
+            file=sys.stderr,
+        )
+    if not keys:
+        raise UsageError(
+            "--ssh needs an ssh agent on the host, or a key in ~/.ssh without "
+            "a passphrase: neither SSH_AUTH_SOCK nor an IdentityAgent in "
+            "~/.ssh/config names an agent that exists"
+        )
+    print(
+        "cb: no ssh agent on the host, the box gets one of its own with {}".format(
+            ", ".join(portable_path(path) for path in keys)
+        ),
+        file=sys.stderr,
+    )
+    if DRY_RUN:
+        return "/tmp/cb-ssh-agent/agent.sock", lambda: None
+    # Not in the filter's directory: that one is mounted in the box, and the
+    # agent itself would add and remove keys for anyone who asks.
+    directory = tempfile.mkdtemp(prefix="cb-ssh-agent-")
+    path = os.path.join(directory, SSH_SOCKET)
+    try:
+        started = subprocess.run(
+            ["ssh-agent", "-s", "-a", path],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise CbError("--ssh: cannot start ssh-agent: {}".format(error))
+    found = re.search(r"SSH_AGENT_PID=(\d+)", started.stdout)
+    if started.returncode != 0 or not found:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise CbError(
+            "--ssh: cannot start ssh-agent: {}".format(started.stderr.strip())
+        )
+    pid = int(found.group(1))
+    added = subprocess.run(
+        ["ssh-add", "-q"] + keys,
+        env=dict(os.environ, SSH_AUTH_SOCK=path, SSH_ASKPASS_REQUIRE="never"),
+        capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10,
+    )
+    if added.returncode != 0:
+        stop_ssh_agent(pid, directory)
+        raise CbError("--ssh: ssh-add failed: {}".format(added.stderr.strip()))
+    return path, lambda: stop_ssh_agent(pid, directory)
 
 
 def warn_missing_ssh_keys(upstreams, allowed):
@@ -2760,8 +2887,9 @@ def warn_missing_ssh_keys(upstreams, allowed):
         )
 
 
-def start_ssh_filter(directory, upstreams, allowed):
-    """Fork off the filter for a box on Linux, listening in `directory`."""
+def start_ssh_filter(directory, upstreams, allowed, cleanup=None):
+    """Fork off the filter for a box on Linux, listening in `directory`.
+    `cleanup` runs when it ends."""
     if DRY_RUN:
         print("+ ssh filter: {} -> {}".format(directory, ", ".join(upstreams)))
         return
@@ -2775,19 +2903,26 @@ def start_ssh_filter(directory, upstreams, allowed):
     except OSError as error:
         shutil.rmtree(directory, ignore_errors=True)
         raise CbError("--ssh: cannot listen at {}: {}".format(path, error))
+
+    def finish():
+        shutil.rmtree(directory, ignore_errors=True)
+        if cleanup:
+            cleanup()
+
     fork_server(
         "ssh-filter.log",
         lambda alive: serve_threads(
             listener, lambda conn: serve_ssh_connection(conn, upstreams, allowed), alive
         ),
-        cleanup=lambda: shutil.rmtree(directory, ignore_errors=True),
+        cleanup=finish,
     )
     listener.close()
 
 
-def start_ssh_relay(upstreams, allowed):
+def start_ssh_relay(upstreams, allowed, cleanup=None):
     """Fork off the filter for a box on the Mac, on the loopback, and return
-    the environment cb-entry starts cb-relay with."""
+    the environment cb-entry starts cb-relay with. `cleanup` runs when it
+    ends."""
     token = secrets.token_hex(16)
     env = {"SSH_AUTH_SOCK": BOX_SSH_RELAY_SOCK, "CB_SSH_TOKEN": token}
     if DRY_RUN:
@@ -2803,6 +2938,7 @@ def start_ssh_relay(upstreams, allowed):
             lambda conn: serve_ssh_connection(conn, upstreams, allowed, token),
             alive,
         ),
+        cleanup=cleanup,
     )
     listener.close()
     return env
@@ -2834,14 +2970,23 @@ def start_ssh(fingerprints, name):
                 sys.platform
             )
         )
-    upstreams = ssh_upstreams()
     allowed = set(fingerprints) or None
-    if allowed:
-        warn_missing_ssh_keys(upstreams, allowed)
-    if mac:
-        return [], start_ssh_relay(upstreams, allowed)
-    directory = runtime_socket_dir("--ssh", "ssh", name, SSH_SOCKET)
-    start_ssh_filter(directory, upstreams, allowed)
+    upstreams = ssh_upstreams()
+    stop_agent = None
+    if not upstreams:
+        agent, stop_agent = start_own_ssh_agent(allowed)
+        upstreams = [agent]
+    try:
+        if allowed:
+            warn_missing_ssh_keys(upstreams, allowed)
+        if mac:
+            return [], start_ssh_relay(upstreams, allowed, stop_agent)
+        directory = runtime_socket_dir("--ssh", "ssh", name, SSH_SOCKET)
+        start_ssh_filter(directory, upstreams, allowed, stop_agent)
+    except BaseException:
+        if stop_agent:
+            stop_agent()
+        raise
     return (
         [(directory, BOX_SSH_DIR, False)],
         {"SSH_AUTH_SOCK": "{}/{}".format(BOX_SSH_DIR, SSH_SOCKET)},
